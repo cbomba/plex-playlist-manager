@@ -1,88 +1,122 @@
-# Plex Playlist Manager
+# Plex Playlist Manager — community edition
 
-Preview and copy regular audio playlists to Plex Home and shared users on the same Plex Media Server. Built for Synology Web Station with Python's standard library: no Flask, PlexAPI, pip packages, or extra application server.
+Sign in with Plex, see your own audio playlists, share selected playlists with specific members of the same Plex server, and pull shared playlists into your own account. Python 3.9-compatible WSGI application using only the standard library, designed for Synology Web Station.
 
-**Early release.** Preview has been exercised on a Synology installation. Sync has automated tests using a simulated Plex server; broad real-server compatibility is not yet established. Start with one disposable playlist and one recipient. Python 3.9-compatible syntax is retained for Web Station, but use a supported Python runtime where your NAS allows it.
+## Permanent playlist order in 0.3.0
 
-## Features
+With enable_sync enabled, choose **Shuffle Playlist** under My playlists. Balanced Shuffle uses Plex track artist (originalTitle or grandparentTitle) and album metadata, randomizes tracks within albums and prefers different artists and albums. It relaxes spacing for uneven libraries and missing tags. Random Shuffle uses Python SystemRandom.shuffle without filtering outcomes. A shuffle can legitimately return the current order.
 
-- Lists audio playlists; smart playlists remain visible and disabled.
-- Discovers Plex Home and Music-library shared users, merging duplicates.
-- Compares ordered ratingKeys, including repeated tracks, across paginated responses.
-- Preview reports CREATE, UPDATE, UP TO DATE, or ERROR using exact title matches.
-- Optional Sync Selected creates or updates recipient playlists and verifies the result.
-- Plex tokens remain on the server, never in page content or URLs sent to the browser.
-- No background syncing, analytics, external scripts, or cloud hosting dependency.
+Generate or regenerate to compare the first 25 tracks. Preview only reads Plex. Apply and confirm to reorder the entire playlist, including tracks beyond the preview. Keep the page open. Published shares remain snapshots until refreshed. No music files or playlist objects are replaced.
 
-## Before installing
+The app uses the [Plex playlist move operation](https://python-plexapi.readthedocs.io/en/latest/_modules/plexapi/playlist.html#Playlist.moveItem) with playlistItemID and an optional after ID. It keeps a longest increasing subsequence fixed to minimize PUTs. A large shuffle can still need nearly one request per entry. Batches stop after 100 moves or about six seconds plus request latency. Every batch checks the stored order and entry-to-track mapping. A private SQLite table holds previews (valid 15 minutes), progress and one original order per account, server and playlist. A newer preview supersedes the previous preview for that playlist. The existing write lock and a two-minute reservation between batches exclude conflicting app syncs. Avoid external edits during writes.
 
-This is an administrator tool, **not a public website**. It has no built-in login. Anyone who can reach it can inspect playlists and users, and—when sync is enabled—request playlist changes. Restrict it to trusted administrators through your network and/or an authenticated reverse proxy. Never expose it directly to the internet. Sharing this source repository does not publish your Plex server or credentials.
+**Undo Last Shuffle** previews the saved order. Confirm to restore it. Undo also recovers partial moves. After a disconnect wait two minutes for the reservation to expire. Undo will overwrite later manual order changes and refuses changed entry identities, including those replaced by sync. If Plex rejects move requests the app stops without recreating the playlist. Recovery also requires move support. Successful restoration consumes the backup. An interrupted operation can leave a partial order until restored.
 
-Updates replace the recipient playlist's tracks and order with the source. Plex operations are not transactional. If a request fails, the result may be partial; inspect the playlist and preview again. Do not edit a destination simultaneously in another Plex client.
+### Upgrade from the community edition
+
+Back up the deployed WSGI file outside the web root and the private SQLite state with workers paused. Retain the existing config path, canonical HTTPS URL and private directory. Replace only plex.wsgi and reload the Web Station worker. The new table is created automatically. No package install or new service is required. Test with a small disposable regular playlist, preview, confirm, check normal Plex playback order and undo before trying a large library. Roll back by restoring the previous WSGI file and reloading. Undo first if needed because code rollback does not reverse Plex moves.
+
+## What changed in 0.2.1
+
+The unauthenticated administrator interface has been replaced. Users sign in on Plex's own site; this application never collects passwords. Every playlist/API request revalidates the signed-in account, its access to the configured Plex server, and Music library access. A user can only write to their own account. The old owner-token/shared-user switching endpoints are no longer present.
+
+Sharing is **opt-in and recipient-specific**. Click **Share with people…**, search the member list, select recipients, and click **Save sharing**. Only the owner and those recipients can browse or pull the share; checks apply to preview and sync as well as the catalogue. Existing shares from 0.2.0 become owner-only until recipients are chosen. Removing someone blocks future previews/pulls, including previously issued preview tickets; already imported Plex copies remain unchanged.
+
+The authenticated server owner seeds the member directory from Plex Home and server-sharing data when opening the catalogue. Only names and account IDs are retained, never directory access tokens. Other authenticated members appear after their first sign-in too. If the owner has never opened this version, ordinary members initially see only already-known accounts. Managed profiles without independent Plex credentials are omitted. Previously discovered names may remain listed after their server invitation is revoked, but server-membership validation still prevents access.
+
+Sharing is **opt-in**. The community catalogue shows only playlists their owners explicitly publish here. A share is a snapshot of the title and ordered track IDs; click **Refresh shared snapshot** to publish later edits. No publisher credentials are retained with a share, and no music files are copied or streamed by this application. Sharing means publishing to members of this server, not pushing into other people's accounts.
+
+A user's first visit shows a sign-in page. After signing in:
+
+1. **My playlists** shows their own audio playlists. Smart playlists are visible but cannot be shared.
+2. **Share with people…** opens a recipient picker; **Save sharing** publishes or refreshes the snapshot for the selected people. **Stop sharing** removes it from the catalogue; already imported copies remain.
+3. **Shared with me & my shares** shows snapshots addressed to you plus your own shares and recipient lists.
+4. **Preview pull** compares a snapshot with a playlist of the same title in the signed-in user's account.
+5. **Sync to my account** creates a playlist or replaces their existing matching playlist's tracks and order. It never writes to the publisher's account.
 
 ## Requirements
 
-- Synology Web Station with a Python WSGI profile and Apache/mod_wsgi, or a compatible Unix WSGI host.
-- Python 3.9 or newer with standard-library `fcntl` support (Linux/macOS; native Windows is unsupported).
-- Access from the WSGI worker to your Plex server and HTTPS access to `plex.tv`.
-- The server owner's Plex token, stored in a protected file readable by the WSGI service.
-- Recipients already invited to the server and allowed to access the source Music library.
+- Python 3.9+ with `sqlite3`, `fcntl`, and the remaining standard library; Linux/macOS (not native Windows).
+- A configured Web Station Python WSGI service or compatible Unix WSGI host. No Flask/PlexAPI dependency.
+- A stable **HTTPS** application URL, including its alias path and trailing slash.
+- Connectivity to the configured Plex server and `https://plex.tv`.
+- A private, persistent state directory outside all web roots, writable only by the WSGI worker account.
+- Each person needs a full Plex account with Music access to this server. Managed Home profiles without independent Plex credentials are not supported in this version; it does not silently use the Home owner's identity.
 
-## Synology setup
+## Configuration
 
-1. Download this repository. Put `plex.wsgi` in the application directory you will configure in Web Station. Keep configuration and credentials **outside the web root**.
-2. Copy `config.example.json` to `/etc/plex-playlist-manager/config.json`, or choose another protected path and change `CONFIG_FILE` near the top of `plex.wsgi`. Hosts that support process environment variables can instead set `PLEX_PLAYLIST_CONFIG` to that absolute path.
-3. Put only the owner token in the configured `token_file`. Give the Web Station service account read access, but do not grant access to all users. Do not commit this file. See Plex's [token documentation](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/) for obtaining a token.
-4. Adjust `plex_url` and `server_name`. The default URL assumes Plex and Web Station run on the same NAS. Keep `enable_sync` set to `false` initially.
-5. In Web Station, select the Python WSGI service/profile and map an alias such as `/plex-playlists/` to this application's `plex.wsgi`. The WSGI callable is named `application`. Use your existing working Python profile if you have one; Synology's exact labels vary by package version. No pip packages are required. Confirm that Web Station **executes** the WSGI file rather than serving its source as a download.
-6. Restrict access to trusted administrators and open the alias. Choose a regular playlist and recipient, then click **Preview Sync**.
-7. To permit writes, set `"enable_sync": true` in the protected configuration and reload the WSGI application through Web Station. Run a fresh preview, review CREATE/UPDATE results, and click **Sync Selected**.
+The application reads `/etc/plex-playlist-manager/config.json` by default. Set `PLEX_PLAYLIST_CONFIG` in the WSGI process environment or change the default `CONFIG_FILE` path in `plex.wsgi` to use another path. Do not rely on an Apache request-level environment variable: this setting uses the Python process environment.
 
-Configuration is read when the WSGI module loads; restart/reload the application after changes. A missing configuration file uses defaults with sync disabled. Invalid JSON or inaccessible configuration can prevent startup.
-
-### Configuration reference
+Start from `config.example.json`:
 
 | Setting | Purpose |
 | --- | --- |
-| `plex_url` | Base URL of your Plex Media Server, without a path prefix. Default `http://127.0.0.1:32400`. |
-| `server_name` | Display name in the header. |
-| `token_file` | Protected plain-text owner token file. |
-| `preferences_file` | Optional absolute path to Plex's `Preferences.xml`; when nonempty, its `PlexOnlineToken` is used instead of `token_file`. Do not broaden access to Plex's entire private configuration just for this app. |
-| `enable_sync` | Boolean; defaults to `false`. Set `true` only after preview and access controls are checked. |
+| `plex_url` | Fixed server base URL, typically `http://127.0.0.1:32400` when hosted on the NAS. No path suffix or embedded credentials. |
+| `server_name` | Friendly name reserved for display/configuration. |
+| `machine_identifier` | Exact `machineIdentifier` from the server's `GET /identity` response. Login checks it against the user's Plex resources and the local server. |
+| `public_url` | Full HTTPS URL, e.g. `https://nas.example.com/plex-playlists/`. Must end in `/`. Used for login return, cookie scope, and same-origin request checks. |
+| `state_dir` | Absolute path to a dedicated persistent private directory; permissions **0700**, owned by the actual WSGI worker account. |
+| `enable_sync` | Boolean. Defaults to `false`; sharing and preview work, but pulling cannot write until this is `true`. |
 
-An optional Synology Preferences path may resemble `/volume1/Plex/Library/Application Support/Plex Media Server/Preferences.xml`, but it varies by installation. A dedicated token file avoids requiring the WSGI worker to read that broader configuration.
+The old `token_file` and `preferences_file` settings are no longer used. There is no app-wide owner token. Settings load when the WSGI process imports the application; reload/restart it after edits.
 
-## How preview and sync work
+## Install or upgrade on Synology
 
-Source playlists are read using the owner token. Recipient access is obtained from this server's shared-server tokens or a Home-user authentication switch followed by a server-resource lookup. PIN-protected Home users without an available shared-server token are reported as unsupported.
+Back up the current app. Use a separate staging directory for the downloaded source; do not replace the running file until the configuration and private database are ready.
 
-Preview matches exact titles. Multiple matching destination playlists, smart destinations, and unsupported items produce errors. Missing playlists produce CREATE; different ordered tracks produce UPDATE. Empty sources cannot create a new playlist with the supported API, but can empty an existing playlist when syncing an update.
+The included `install_synology.py` automates installation when run with sudo **on the NAS**. It queries the local Plex identity, writes private configuration, verifies startup as the selected service account, saves the old app outside the web root, and installs the new file. It also moves other `.wsgi` files in the application directory into the private backup directory so that old test/admin apps cannot provide an unprotected alternate endpoint. Use it only with a dedicated Plex Playlist Manager directory.
 
-A preview authorizes only its reviewed source/user pair through a signed ticket that expires after 15 minutes. Sync rechecks the current contents and recipient visibility. Changed previews are refused, and already identical playlists are left alone. A process lock serializes app sync operations on the host.
+Example (adjust paths, URL, and service account):
 
-Updates preserve the destination playlist ID: new entries are appended and verified before the old `playlistItemID` entries are removed. Final ordered track IDs are checked. A write failure reports **CHECK REQUIRED** and stops the remaining batch; there are no automatic write retries or rollback. Run a new preview after inspecting the destination. The application cannot prevent edits by other Plex clients during a sync.
+```sh
+sudo /usr/local/bin/python3.9 /volume1/Files/Scripts/plex-playlist-community-install/install_synology.py \
+  --app-dir /volume1/Files/Scripts/plex-playlist-web \
+  --private-dir /volume1/Files/Scripts/plex-playlist-private \
+  --public-url https://nas.example.com/plex-playlists/ \
+  --service-user http \
+  --enable-sync
+```
 
-Only regular audio playlists on the same server are supported. Artwork, descriptions, sharing rules, and smart filters are not copied. Title matching is not a persistent source/destination relationship: renaming a source can cause a later CREATE.
+The installer must be next to the new `plex.wsgi`. `http` is an example: use the account that actually runs this Web Station WSGI application. A directory owned by a different account will prevent session storage. The installer startup check verifies the supplied account can use the configuration/database; verify the real Web Station worker uses the same account. Do not solve permission issues with `chmod 777`.
 
-## Tests
+Reload the existing Web Station WSGI application and visit its HTTPS alias. Ensure no older `PLEX_PLAYLIST_CONFIG` process environment setting overrides the installed configuration. Signed-out visits must show **Sign in with Plex**, with no playlists or user directory. Test with two separate real Plex accounts: publish a disposable playlist from one, preview and pull it from the other, and verify the result in Plex. The installer does not perform real playlist writes or complete a Plex login.
+
+Manual installation is also possible: configure the file path, create the private state directory with correct ownership/mode, install `plex.wsgi`, and reload the WSGI worker. The callable is `application`. Disable all older app/admin aliases. Web Station must execute WSGI, not serve Python or database files as downloads.
+
+## Security and data handling
+
+- Sign-in follows Plex's documented [PIN/Auth App flow](https://forums.plex.tv/t/authenticating-with-plex/609370). Passwords and MFA stay on Plex's site.
+- Login state is bound to a short-lived browser session and consumed once. Successful authentication rotates the session ID.
+- Cookies are opaque, Secure, HttpOnly, SameSite=Lax, scoped to the configured alias, and expire after eight hours. Sign out deletes the server-side session.
+- Plex account tokens are stored server-side in the private SQLite database until logout/expiry. They are plaintext at rest inside a permissions-restricted directory, not encrypted by the application. Protect NAS backups and disk access accordingly. Publisher tokens are not attached to shared snapshots.
+- All state-changing requests require the current session's CSRF token and exact configured Origin. Signed pull previews are bound to the user/session, source revision, server, and destination contents, and expire after ten minutes.
+- The browser never receives Plex account/server access tokens. Errors avoid raw upstream response bodies or credential-bearing URLs. Redirects on server-side HTTP requests are blocked.
+- Plex account and server membership are checked before catalogue, publish, preview, and sync operations. A Plex outage prevents these actions; there is no offline administrator bypass.
+- Sharing makes a snapshot's title, author display name, count and ordered local track references available to the explicitly selected recipients who are signed-in Music users of this server. Unpublished playlists remain private. Published snapshots persist after logout and are not automatically withdrawn when a publisher leaves the server; administrators can remove them from the private database. Automatic publisher-membership cleanup is not implemented.
+- Session records expire and are pruned as requests arrive. Sign-in/session creation is rate-limited by the directly connected IP. Behind a reverse proxy this may be the proxy's address; untrusted forwarded headers are not used.
+
+Keep this early release on a trusted network or VPN until real-account testing is complete. Use a valid HTTPS certificate; Secure cookies will not work over plain HTTP. Do not expose the SQLite file, private config, old app backups, or state directory through Web Station, SMB guest access, or GitHub. Never enable Plex network-based authentication bypass for untrusted clients.
+
+## Sync behavior and limits
+
+Only regular audio playlists from the same server are supported. Recipients must have access to every referenced track. Exact title matches determine the destination; an UPDATE explicitly replaces that matching playlist's contents. Multiple matches and smart destinations are rejected. Artwork, descriptions, filters, and playlist sharing rules are not copied.
+
+Shared snapshots contain 1–10,000 tracks. Smart and empty playlists cannot be published. Changes in the source Plex playlist are not live until its owner refreshes the snapshot. This is manual pull syncing, not a subscription or scheduled mirror.
+
+Updates append and verify the requested tracks before removing original playlist item IDs, preserving destination playlist identity. The final ordered list, including duplicates, is verified. Plex does not offer a transaction: a write failure can leave partial changes and reports **CHECK REQUIRED**. Inspect your destination playlist and run a fresh preview before retrying. No automatic write retries or rollback occur. A host file lock serializes app writes and publication changes; it cannot lock out edits made in another Plex client.
+
+## Tests and release status
 
 ```sh
 python3 -m unittest discover -s tests -v
 ```
 
-Tests use simulated responses and do not require a token or contact Plex. They cover comparison, pagination, authentication flow, signed tickets, stale previews, creation, updates, duplicates, access failures, and partial writes. Python 3.9 grammar is checked by the test loader. CI runs the suite on multiple Python versions on Linux.
+54 automated tests cover signed-out access, session expiry/rotation, PIN state, CSRF, exact origin, server/library membership, account isolation, ownership, publication, signed previews, replay/staleness, create/update, duplicate ordering, pagination and partial failures. Tests simulate Plex and do not require credentials or modify real playlists. Python 3.9 syntax and browser JavaScript syntax have been checked locally. Live Plex sign-in and two-account sync validation remain required after installation; do not interpret simulated tests as proof of all Plex version behavior.
 
-## Troubleshooting
+The CI workflow runs tests on Linux with multiple Python versions. Report reproducible bugs using synthetic playlist/user names and sanitized details. Do not upload credentials, database files, private configuration, or screenshots containing account details.
 
-- **Preview-only banner:** intentional until `enable_sync` is true and the WSGI worker reloads.
-- **HTTP 401/403:** check the owner token, recipient invitation, and library access. Never post tokens or raw credential-bearing responses in an issue.
-- **Home user requires authentication:** PIN entry is not implemented; use a supported recipient with server access.
-- **Playlist changed after preview:** run Preview Sync again.
-- **CHECK REQUIRED:** a write may have partly completed. Inspect the destination, then preview again. Do not blindly repeat a failed sync.
-- **Generic startup/read error:** check the Web Station log, configuration path, token-file permissions, and connectivity. Redact private data before sharing logs.
+## Rollback
 
-## Contributing and license
+The installer prints a private backup location for the previous `plex.wsgi`. Restoring that file reintroduces the old unauthenticated administrator interface, so keep it restricted to administrators. App rollback does not undo Plex playlist changes. The private SQLite database contains published snapshots and sessions; back it up securely before changing releases or removing it.
 
-Bug reports and pull requests are welcome. Include Python/Web Station/Plex versions, the failing operation, and sanitized reproduction steps. Use synthetic playlist/user names in screenshots and tests.
-
-MIT licensed; see [LICENSE](LICENSE). This is an independent project, not affiliated with Plex or Synology. Direct playlist API behavior was cross-checked against the [PlexAPI playlist implementation](https://python-plexapi.readthedocs.io/en/latest/_modules/plexapi/playlist.html); PlexAPI is not a runtime dependency.
+MIT licensed. Independent project, not affiliated with Plex or Synology. The playlist HTTP operations were cross-checked against the [PlexAPI playlist source](https://python-plexapi.readthedocs.io/en/latest/_modules/plexapi/playlist.html); PlexAPI is not a runtime dependency.

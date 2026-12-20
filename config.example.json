@@ -1,7 +1,8 @@
 {
   "plex_url": "http://127.0.0.1:32400",
   "server_name": "My Plex Server",
-  "token_file": "/etc/plex-playlist-manager/token",
-  "preferences_file": "",
+  "machine_identifier": "REPLACE_WITH_PLEX_SERVER_MACHINE_IDENTIFIER",
+  "public_url": "https://nas.example.com/plex-playlists/",
+  "state_dir": "/volume1/Files/Scripts/plex-playlist-private/state",
   "enable_sync": false
 }
