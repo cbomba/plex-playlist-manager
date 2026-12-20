@@ -31,7 +31,7 @@ PUBLIC_URL = SETTINGS.get("public_url", "")
 STATE_DIR = SETTINGS.get("state_dir", "/var/lib/plex-playlist-manager")
 ENABLE_SYNC = SETTINGS.get("enable_sync", False) is True
 PRODUCT = "Plex Playlist Manager"
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 CLIENT_ID = ""
 SESSION_SECONDS = 8 * 3600
 COOKIE = "plex_pm_session"
@@ -47,7 +47,7 @@ def request(url, token=None, accept=None, method="GET", write=False):
     parsed = urllib.parse.urlsplit(url)
     local = urllib.parse.urlsplit(PLEX_URL)
     home_switch = (parsed.scheme == "https" and parsed.netloc == "plex.tv"
-                   and parsed.path == "/api/v2/pins")
+                   and (parsed.path == "/api/v2/pins" or re.fullmatch(r"/api/home/users/[0-9]+/switch", parsed.path)))
     local_write = ((parsed.scheme, parsed.netloc) == (local.scheme, local.netloc) and write and (
         (method == "POST" and parsed.path == "/playlists") or
         (method == "PUT" and re.fullmatch(r"/playlists/[0-9]+/items/[0-9]+/move", parsed.path)
@@ -107,7 +107,10 @@ def get_playlists(token):
 
     for item in items:
         # We only want regular audio playlists.
-        if item.attrib.get("playlistType") != "audio":
+        if (item.tag != "Playlist" or item.get("playlistType") != "audio"
+                or item.get("shared", "").lower() in ("1", "true")
+                or item.get("owned", "").lower() in ("0", "false")
+                or item.get("allowEdit", "").lower() in ("0", "false")):
             continue
 
         is_smart = item.attrib.get("smart") == "1"
@@ -470,7 +473,7 @@ def publish(store, session, token, key, recipients):
                secrets.token_hex(16), int(time.time())))
             store.db.execute('DELETE FROM share_recipients WHERE share_id=?', (sid,))
             store.db.executemany('INSERT INTO share_recipients VALUES (?,?)', [(sid,uid) for uid in recipients])
-    return {'message': 'Shared with %s selected %s. They can sign in and find it under Shared with me.' % (len(recipients), 'person' if len(recipients)==1 else 'people')}
+    return {'message': 'Portal access saved for %s selected %s. No Plex copy was made.' % (len(recipients), 'person' if len(recipients)==1 else 'people')}
 
 
 def unpublish(store, session, sid):
@@ -496,13 +499,26 @@ def pull_state(store, session, token, sid):
     if not store.db.execute('SELECT 1 FROM share_recipients WHERE share_id=? AND user_id=?', (sid,session['user_id'])).fetchone():
         raise AppError('This playlist is not shared with your account.', 403)
     keys = json.loads(share['tracks'])
-    matches = [p for p in get_playlists(token) if p['title'] == share['title']]
+    return destination_state(share, keys, token)
+
+
+def destination_matches(share, token):
+    return [p for p in get_playlists(token) if p['title'] == share['title']
+            and not (share.get('direct') and p['ratingKey'] == share['source'])]
+
+
+def destination_state(share, keys, token):
+    matches = destination_matches(share, token)
     if len(matches) > 1 or (matches and matches[0]['smart']):
         raise AppError('Your account has duplicate titles or a smart playlist with this title. Rename it before pulling.')
     target = matches[0]['ratingKey'] if matches else None
+    if target is not None and not target.isdigit():
+        raise AppError('Invalid destination playlist ID.')
     if target == share['source']:
         raise AppError('Destination resolved to the publisher playlist. Sync blocked.', 403)
     old = read_target_items(target, token) if target else []
+    if matches and matches[0].get('tracks', len(old)) != len(old):
+        raise AppError('Incomplete destination playlist.')
     status = 'CREATE' if target is None else ('UP TO DATE' if keys == keys_of(old) else 'UPDATE')
     for offset in range(0, len(keys), 100):
         batch = list(dict.fromkeys(keys[offset:offset + 100]))
@@ -512,8 +528,8 @@ def pull_state(store, session, token, sid):
     return share, keys, target, old, status
 
 
-def make_ticket(store, session, share, keys, target, old):
-    payload = dict(session=session['id'], user=session['user_id'], share=share['id'], revision=share['revision'],
+def make_ticket(store, session, share, keys, target, old, copy_to=None):
+    payload = dict(copy_to=copy_to, session=session['id'], user=session['user_id'], share=share['id'], revision=share['revision'],
                    machine=MACHINE, expires=int(time.time())+600,
                    fingerprint=fingerprint(share['title'], keys, target, keys_of(old)))
     raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(',', ':')).encode()).decode()
@@ -551,40 +567,116 @@ def sync_pull(store, session, token, ticket):
     if not ENABLE_SYNC:
         raise AppError('Sync is disabled in server configuration.', 403)
     plan = verify_ticket(store, session, ticket)
-    attempted = False
+    if plan.get('copy_to'):
+        raise AppError('Wrong preview type.', 403)
     with store.locked():
         share, keys, target, old, status = pull_state(store, session, token, plan['share'])
-        scope = json.dumps([MACHINE, session['user_id'], target])
-        saved = store.db.execute('SELECT body FROM shuffle_state WHERE scope=?', (scope,)).fetchone()
-        if saved and json.loads(saved[0]).get('job', {}).get('until', 0) > time.time():
-            raise AppError('Shuffle in progress. Try syncing later.', 409)
+        check_reorder(store, session['user_id'], target)
         if share['revision'] != plan['revision']:
             raise AppError('The publisher refreshed this playlist. Preview again.', 409)
         if status == 'UP TO DATE':
             return {'status': status, 'detail': 'Your tracks already match. No changes made.'}
         if fingerprint(share['title'], keys, target, keys_of(old)) != plan['fingerprint']:
             raise AppError('Your playlist changed after preview. Preview again.', 409)
-        try:
-            attempted = True
-            if target is None:
-                target = add_tracks(None, keys, token, MACHINE, share['title'])
-            else:
-                add_tracks(target, keys, token, MACHINE)
-                combined = read_target_items(target, token)
-                if (keys_of(combined) != keys_of(old) + keys or
-                        [i.get('playlistItemID') for i in combined[:len(old)]] != [i.get('playlistItemID') for i in old]):
-                    raise AppError('Appended tracks could not be verified; original entries were not removed.')
-                for item in old:
-                    request(PLEX_URL + '/playlists/%s/items/%s' % (target, item.get('playlistItemID')),
-                            token, method='DELETE', write=True)
-            if playlist_keys(target, token) != keys:
-                raise AppError('Final track order could not be verified.')
-            return {'status': 'CREATED' if status == 'CREATE' else 'UPDATED',
-                    'detail': 'Verified %s tracks in your Plex account.' % len(keys)}
-        except Exception:
-            if attempted:
-                return {'status': 'CHECK REQUIRED', 'detail': 'Changes may be partial. Inspect your Plex playlist and preview again before retrying.'}
-            raise
+        return write_copy(share, keys, target, old, status, token)
+
+
+def write_copy(share, keys, target, old, status, token):
+    try:
+        if target is None:
+            target = add_tracks(None, keys, token, MACHINE, share['title'])
+        else:
+            add_tracks(target, keys, token, MACHINE)
+            combined = read_target_items(target, token)
+            if (keys_of(combined) != keys_of(old) + keys or
+                    [i.get('playlistItemID') for i in combined[:len(old)]] != [i.get('playlistItemID') for i in old]):
+                raise AppError('Appended tracks could not be verified; original entries were not removed.')
+            for item in old:
+                request(PLEX_URL + '/playlists/%s/items/%s' % (target, item.get('playlistItemID')),
+                        token, method='DELETE', write=True)
+        listed = destination_matches(share, token)
+        if (len(listed) != 1 or listed[0]['smart'] or listed[0]['ratingKey'] != target
+                or target == share['source'] or listed[0].get('tracks', len(keys)) != len(keys)
+                or playlist_keys(target, token) != keys):
+            raise AppError('Final track order could not be verified.')
+        return {'status': 'CREATED' if status == 'CREATE' else 'UPDATED',
+                'detail': 'Verified %s tracks in the destination account.' % len(keys)}
+    except Exception:
+        return {'status': 'CHECK REQUIRED', 'detail': 'Changes may be partial. Inspect the destination and preview again before retrying.'}
+
+
+def recipient_token(session, owner_token, uid):
+    if not isinstance(uid, str) or not uid.isascii() or not uid.isdigit() or uid == session['user_id']:
+        raise AppError('Choose another Plex account.')
+    account = session['account']
+    url = 'https://plex.tv/api/servers/' + urllib.parse.quote(MACHINE, safe='') + '/shared_servers'
+    root = ET.fromstring(request(url, account, 'application/xml'))
+    matches = [s for s in root.iter('SharedServer') if s.get('userID') == uid and
+               any(section.get('shared', '').lower() in ('1','true','yes') and
+                   (section.get('type') == 'artist' or section.get('title','').lower() == 'music')
+                   for section in s.iter('Section'))]
+    if len(matches) > 1:
+        raise AppError('Ambiguous server membership.')
+    token = matches[0].get('accessToken') if matches else None
+    if not token:
+        home = json.loads(request('https://plex.tv/api/v2/home/users', account, 'application/json'))
+        person = next((u for u in home.get('users', []) if str(u.get('id')) == uid), None)
+        if not person or person.get('protected') or person.get('admin'):
+            raise AppError('No accessible recipient Music token or eligible Home account.')
+        switch = ET.fromstring(request('https://plex.tv/api/home/users/%s/switch' % uid,
+                                       account, 'application/xml', method='POST'))
+        auth = switch.get('authenticationToken') or switch.get('authToken')
+        if not auth or auth == account:
+            raise AppError('Home switch failed.')
+        who, token = identity(auth)
+        if who['id'] != uid or who.get('server_owner'):
+            raise AppError('Home account mismatch.')
+    if not token or token in (owner_token, account):
+        raise AppError('Recipient credentials unavailable.')
+    return token
+
+
+def check_reorder(store, uid, key):
+    scope = json.dumps([MACHINE, uid, key])
+    saved = store.db.execute('SELECT body FROM shuffle_state WHERE scope=?', (scope,)).fetchone()
+    if saved and json.loads(saved[0]).get('job', {}).get('until', 0) > time.time():
+        raise AppError('Shuffle in progress. Try syncing later.', 409)
+
+
+def direct_copy(store, session, user, owner_token, data):
+    if not user.get('server_owner') or user['id'] != session['user_id'] or not ENABLE_SYNC:
+        raise AppError('Only the Plex server owner can copy to another account.', 403)
+    apply = data['action'] == 'copy_apply'
+    if apply:
+        plan = verify_ticket(store, session, data.get('ticket'))
+        if not plan.get('copy_to') or data.get('confirmed') is not True:
+            raise AppError('Confirm the destination preview first.', 403)
+        uid, key = plan['copy_to'], plan['share']
+    else:
+        uid, key = data.get('recipient'), data.get('playlist')
+    with store.locked():
+        check_reorder(store, user['id'], key)
+        source = owned_playlist(key, owner_token)
+        keys = playlist_keys(key, owner_token)
+        if not keys or len(keys) != source['tracks']:
+            raise AppError('Empty or incomplete source. Refresh and try again.')
+        token = recipient_token(session, owner_token, uid)
+        share = dict(id=key, title=source['title'], source=key, revision='direct', direct=True)
+        _, _, target, old, status = destination_state(share, keys, token)
+        check_reorder(store, uid, target)
+        if status == 'UP TO DATE':
+            return dict(status='Synchronized', detail='Verified all %d tracks in order.' % len(keys))
+        if not apply:
+            return dict(status='Not Copied' if not target else 'Out of Sync',
+                        detail=('Create a new playlist' if not target else 'Replace the matching playlist (%d tracks)' % len(old))
+                               + ' with %d tracks.' % len(keys),
+                        ticket=make_ticket(store, session, share, keys, target, old, uid))
+        if fingerprint(source['title'], keys, target, keys_of(old)) != plan['fingerprint']:
+            raise AppError('Source or destination changed. Preview again.', 409)
+        result = write_copy(share, keys, target, old, status, token)
+        result['status'] = {'CREATED':'Copied','UPDATED':'Synchronized',
+                            'CHECK REQUIRED':'Verification Failed'}[result['status']]
+        return result
 
 
 def track_info(item):
@@ -833,16 +925,16 @@ loginButton.addEventListener('click', async () => {
 '''.replace('BASE_URL', json.dumps(PUBLIC_URL).replace('<', '\\u003c')).replace('CSRF', json.dumps(csrf))
     else:
         content = '''<div class="account"><span>Signed in as <strong>%s</strong></span><button id="logout" class="secondary">Sign out</button></div>
-        <p class="notice">You control what you share. Pulling a playlist only changes your own account.
-        Choose who can see each shared playlist. Recipients sign in here and pull it into their own account.</p>
+        <p class="notice">Portal invitations let recipients pull a snapshot.
+        Only a confirmed Plex copy writes directly to another account.</p>
         <div id="message" role="status" aria-live="polite"></div>
         <div class="columns"><section><h2>My playlists</h2><p class="muted">Choose people for each regular audio playlist, update recipients, or stop sharing.</p><div id="mine">Loading…</div></section>
-        <section><h2>Shared with me &amp; my shares</h2><p class="muted">Preview a playlist before pulling it into your account.</p><input id="search" type="search" placeholder="Find a playlist or person" aria-label="Search shared playlists"><div id="shared">Loading…</div></section></div>
+        <section><h2>Portal invitations</h2><p class="muted">Preview a playlist before pulling it into your account.</p><input id="search" type="search" placeholder="Find a playlist or person" aria-label="Search shared playlists"><div id="shared">Loading…</div></section></div>
         <section id="recipients" hidden><h2 id="recipientTitle">Choose people</h2>
-        <p>Select the people who can see and pull this playlist. Saving also refreshes the shared snapshot.</p>
+        <p>Select people. A portal invitation alone does not copy a playlist into Plex.</p>
         <p id="peopleWarning" role="status"></p><input id="peopleSearch" type="search" placeholder="Search people" aria-label="Search people">
         <div id="peopleList"></div><p id="recipientCount"></p>
-        <button id="saveRecipients">Save sharing</button> <button id="cancelRecipients" class="secondary">Cancel</button></section>
+        <button id="saveRecipients">Save portal invitation only</button> <button id="cancelRecipients" class="secondary">Cancel</button><button hidden id="direct">Preview Plex copy / sync</button><div id="copyResults"></div></section>
         <section id="preview" hidden><h2>Preview pull</h2><p id="previewText"></p><button id="sync" hidden>Sync to my account</button></section>''' % html.escape(session['name'])
         script = r'''
 const base = BASE_URL, csrf = CSRF;
@@ -941,6 +1033,7 @@ function shufflePanel(p, row) {
 }
 async function load() {
     const data = await api('catalogue');
+    direct.hidden=!data.can_copy;
     people=data.people || []; peopleWarning=data.people_warning || '';
     const mine = document.getElementById('mine'); mine.replaceChildren();
     if (!data.mine.length) mine.textContent='No audio playlists found in your account.';
@@ -948,10 +1041,10 @@ async function load() {
         const row = card(p.title, p.tracks + ' tracks' + (p.smart ? ' · Smart playlist (sharing unavailable)' : ''));
         if(p.share_id) {
             const audience=document.createElement('p');
-            audience.textContent=p.recipients.length ? 'Shared with: '+p.recipients.map(r=>r.name).join(', ') : 'Choose recipients — visible only to you until selected.';
+            audience.textContent=p.recipients.length ? 'Portal invitation: '+p.recipients.map(r=>r.name).join(', ') : 'Choose recipients — visible only to you until selected.';
             row.appendChild(audience);
         }
-        if (!p.smart) row.append(button(p.share_id ? 'Choose people / refresh share' : 'Share with people…', async () => {
+        if (!p.smart) row.append(button(p.share_id ? 'Manage recipients' : 'Choose recipients…', async () => {
             openRecipients(p);
         }));
         if (!p.smart && data.sync_enabled) shufflePanel(p,row);
@@ -964,11 +1057,11 @@ function renderShared() {
     const box=document.getElementById('shared'); box.replaceChildren();
     const term=document.getElementById('search').value.toLowerCase();
     const rows=sharedRows.filter(p => (p.title+' '+p.name).toLowerCase().includes(term));
-    if (!rows.length) box.textContent=term ? 'No shared playlists match this search.' : 'No playlists have been shared with you yet. Use Share with people on one of yours to choose recipients.';
+    if (!rows.length) box.textContent=term ? 'No shared playlists match this search.' : 'No playlists have been shared with you yet. Use Choose recipients on one of yours.';
     rows.forEach(p => {
-        const row=card(p.title,p.name+' · '+p.tracks+' tracks · Shared '+new Date(p.updated*1000).toLocaleDateString());
-        if(p.mine) { const audience=document.createElement('p'); audience.textContent=p.recipients.length ? 'Shared with: '+p.recipients.map(r=>r.name).join(', ') : 'Only you — select recipients in My playlists.'; row.appendChild(audience); }
-        if(p.mine) row.append(button('Stop sharing',async () => {
+        const row=card(p.title,p.name+' · '+p.tracks+' tracks · Invited '+new Date(p.updated*1000).toLocaleDateString());
+        if(p.mine) { const audience=document.createElement('p'); audience.textContent=p.recipients.length ? 'Portal invitation: '+p.recipients.map(r=>r.name).join(', ') : 'Only you — select recipients in My playlists.'; row.appendChild(audience); }
+        if(p.mine) row.append(button('Remove invitation',async () => {
             clearPreview(); const result=await api('unshare',{share:p.id}); await load(); message.textContent=result.message;
         }));
         else row.append(button('Preview pull',async () => {
@@ -990,16 +1083,47 @@ syncButton.addEventListener('click', () => run(async () => {
         await load(); message.textContent=result.detail;
     } catch(error) { throw new Error(error.message+' A request may have completed. Inspect your Plex playlist and preview again before retrying.'); }
 }));
+const direct=document.getElementById('direct');
+direct.onclick=()=>run(async()=>{
+    const output=document.getElementById('copyResults');
+    output.replaceChildren();
+    if(!selectedPeople.size) throw new Error('Select at least one recipient.');
+    const selected=people.filter(p=>selectedPeople.has(p.id));
+    const source=sharingPlaylist;
+    for(const person of selected) {
+        const row=card(person.name+' · '+source.title,'Checking destination…');
+        output.append(row);
+        const detail=row.querySelector('p');
+        try {
+            const plan=await api('copy_preview',{playlist:source.ratingKey,recipient:person.id});
+            detail.textContent=plan.status+' — '+plan.detail;
+            if(plan.ticket) row.append(button('Confirm copy / sync to '+person.name,async()=>{
+                if(!confirm(source.title+' → '+person.name+'\n'+plan.detail)) {
+                    message.textContent='Cancelled.'; return;
+                }
+                row.querySelector('button').remove();
+                detail.textContent='Copying and verifying…';
+                try {
+                    const result=await api('copy_apply',{ticket:plan.ticket,confirmed:true});
+                    detail.textContent=result.status+' — '+result.detail;
+                } catch(e) { detail.textContent='Verification Failed — '+e.message+' Preview again before retrying.'; }
+                message.textContent=detail.textContent;
+            }));
+        } catch(e) { detail.textContent='Unsupported or unavailable — '+e.message; }
+    }
+    message.textContent='Review each destination before confirming.';
+});
 function openRecipients(playlist) {
+    document.getElementById('copyResults').replaceChildren();
     clearPreview(); sharingPlaylist=playlist;
     selectedPeople=new Set((playlist.recipients || []).map(p=>p.id));
-    document.getElementById('recipientTitle').textContent='Share “'+playlist.title+'” with…';
+    document.getElementById('recipientTitle').textContent='Send “'+playlist.title+'” with…';
     document.getElementById('peopleSearch').value='';
     document.getElementById('peopleWarning').textContent=peopleWarning;
     document.getElementById('recipients').hidden=false;
     renderPeople();
     document.getElementById('recipients').scrollIntoView({behavior:'smooth',block:'nearest'});
-    message.textContent='Choose recipients, then save sharing. Nothing has changed yet.';
+    message.textContent='Select recipients and choose an action. Nothing has changed yet.';
 }
 function renderPeople() {
     const box=document.getElementById('peopleList'); box.replaceChildren();
@@ -1010,6 +1134,7 @@ function renderPeople() {
         const label=document.createElement('label'); label.className='person';
         const check=document.createElement('input'); check.type='checkbox'; check.checked=selectedPeople.has(person.id);
         check.addEventListener('change',()=>{
+            document.getElementById('copyResults').replaceChildren();
             if(check.checked) selectedPeople.add(person.id); else selectedPeople.delete(person.id);
             document.getElementById('recipientCount').textContent=selectedPeople.size+' selected';
         });
@@ -1022,7 +1147,7 @@ document.getElementById('cancelRecipients').addEventListener('click',()=>{
     if(busy) return; sharingPlaylist=null; document.getElementById('recipients').hidden=true;
 });
 document.getElementById('saveRecipients').addEventListener('click',()=>run(async()=>{
-    if(!sharingPlaylist || !selectedPeople.size) throw new Error('Select at least one person. Use Stop sharing to remove access for everyone.');
+    if(!sharingPlaylist || !selectedPeople.size) throw new Error('Select at least one person. Use Remove invitation to remove access for everyone.');
     const result=await api('share',{playlist:sharingPlaylist.ratingKey,recipients:[...selectedPeople]});
     sharingPlaylist=null; document.getElementById('recipients').hidden=true;
     await load(); message.textContent=result.message;
@@ -1102,9 +1227,11 @@ def application(environ, start_response):
                 if action == 'catalogue':
                     people, warning = discover_people(store, session, user)
                     result = catalogue(store, session, token)
-                    result.update(people=people, people_warning=warning)
+                    result.update(can_copy=bool(user.get("server_owner") and ENABLE_SYNC), people=people, people_warning=warning)
                 elif action in ('shuffle_preview', 'shuffle_apply', 'shuffle_continue'):
                     result = shuffle_action(store, session, token, data)
+                elif action in ('copy_preview', 'copy_apply'):
+                    result = direct_copy(store, session, user, token, data)
                 elif action == 'share':
                     result = publish(store, session, token, data.get('playlist'), data.get('recipients'))
                 elif action in ('unshare', 'preview'):

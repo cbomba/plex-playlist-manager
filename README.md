@@ -2,6 +2,16 @@
 
 Sign in with Plex, see your own audio playlists, share selected playlists with specific members of the same Plex server, and pull shared playlists into your own account. Python 3.9-compatible WSGI application using only the standard library, designed for Synology Web Station.
 
+## Direct destination copies in 0.3.1
+
+With writes enabled, sign in as the Plex server owner. In My playlists choose **Choose recipients** or **Manage recipients**, check people, then **Preview Plex copy / sync**. Review each destination and confirm individually. No recipient login to this portal is required. **Save portal invitation only** retains the optional snapshot and pull workflow. Previous invitations do not trigger any automatic copies.
+
+Each direct preview and confirmation reads the current source from Plex, including any saved shuffle. The app resolves a fresh Music share token by server and user ID. For eligible Home accounts without one, it switches accounts and verifies the identity and server resource. It never falls back to the owner token. The recipient's regular audio list excludes entries marked shared, unowned or noneditable. A unique exact title is the matching rule. Confirming an update replaces that same-title playlist, even if independently created. Rename unrelated same-title playlists first. Duplicate matches and smart conflicts stop the operation.
+
+Not Copied and Out of Sync require confirmation. Copied and Synchronized require a destination list match and complete ordered track verification. Verification Failed may mean partial changes. Check the destination and preview again before retrying. No native Plex sharing or scheduled synchronization occurs. Removing an invitation does not delete a copy.
+
+Upgrade from 0.3.0 by backing up the WSGI file outside the web root, preserving its CONFIG_FILE and PUBLIC_URL settings, replacing only plex.wsgi and reloading Web Station. No database migration or new dependencies are required. Existing signed-in pages need a refresh.
+
 ## Permanent playlist order in 0.3.0
 
 With enable_sync enabled, choose **Shuffle Playlist** under My playlists. Balanced Shuffle uses Plex track artist (originalTitle or grandparentTitle) and album metadata, randomizes tracks within albums and prefers different artists and albums. It relaxes spacing for uneven libraries and missing tags. Random Shuffle uses Python SystemRandom.shuffle without filtering outcomes. A shuffle can legitimately return the current order.
@@ -18,9 +28,9 @@ Back up the deployed WSGI file outside the web root and the private SQLite state
 
 ## What changed in 0.2.1
 
-The unauthenticated administrator interface has been replaced. Users sign in on Plex's own site; this application never collects passwords. Every playlist/API request revalidates the signed-in account, its access to the configured Plex server, and Music library access. A user can only write to their own account. The old owner-token/shared-user switching endpoints are no longer present.
+The unauthenticated administrator interface has been replaced. Users sign in on Plex's own site; this application never collects passwords. Every playlist/API request revalidates the signed-in account, its access to the configured Plex server, and Music library access. Ordinary members can only write to their own accounts. The server owner also has the direct copy workflow above.
 
-Sharing is **opt-in and recipient-specific**. Click **Share with people…**, search the member list, select recipients, and click **Save sharing**. Only the owner and those recipients can browse or pull the share; checks apply to preview and sync as well as the catalogue. Existing shares from 0.2.0 become owner-only until recipients are chosen. Removing someone blocks future previews/pulls, including previously issued preview tickets; already imported Plex copies remain unchanged.
+Sharing is **opt-in and recipient-specific**. Click **Choose recipients…**, search the member list, select recipients, and click **Save portal invitation only**. Only the owner and those recipients can browse or pull the share; checks apply to preview and sync as well as the catalogue. Existing shares from 0.2.0 become owner-only until recipients are chosen. Removing someone blocks future previews/pulls, including previously issued preview tickets; already imported Plex copies remain unchanged.
 
 The authenticated server owner seeds the member directory from Plex Home and server-sharing data when opening the catalogue. Only names and account IDs are retained, never directory access tokens. Other authenticated members appear after their first sign-in too. If the owner has never opened this version, ordinary members initially see only already-known accounts. Managed profiles without independent Plex credentials are omitted. Previously discovered names may remain listed after their server invitation is revoked, but server-membership validation still prevents access.
 
@@ -29,8 +39,8 @@ Sharing is **opt-in**. The community catalogue shows only playlists their owners
 A user's first visit shows a sign-in page. After signing in:
 
 1. **My playlists** shows their own audio playlists. Smart playlists are visible but cannot be shared.
-2. **Share with people…** opens a recipient picker; **Save sharing** publishes or refreshes the snapshot for the selected people. **Stop sharing** removes it from the catalogue; already imported copies remain.
-3. **Shared with me & my shares** shows snapshots addressed to you plus your own shares and recipient lists.
+2. **Choose recipients…** opens a recipient picker; **Save portal invitation only** publishes or refreshes the snapshot for the selected people. **Remove invitation** removes it from the catalogue; already imported copies remain.
+3. **Portal invitations** shows snapshots addressed to you plus your own shares and recipient lists.
 4. **Preview pull** compares a snapshot with a playlist of the same title in the signed-in user's account.
 5. **Sync to my account** creates a playlist or replaces their existing matching playlist's tracks and order. It never writes to the publisher's account.
 
@@ -111,7 +121,7 @@ Updates append and verify the requested tracks before removing original playlist
 python3 -m unittest discover -s tests -v
 ```
 
-54 automated tests cover signed-out access, session expiry/rotation, PIN state, CSRF, exact origin, server/library membership, account isolation, ownership, publication, signed previews, replay/staleness, create/update, duplicate ordering, pagination and partial failures. Tests simulate Plex and do not require credentials or modify real playlists. Python 3.9 syntax and browser JavaScript syntax have been checked locally. Live Plex sign-in and two-account sync validation remain required after installation; do not interpret simulated tests as proof of all Plex version behavior.
+60 automated tests cover signed-out access, session expiry/rotation, PIN state, CSRF, exact origin, server/library membership, account isolation, ownership, publication, signed previews, replay/staleness, create/update, duplicate ordering, pagination and partial failures. Tests simulate Plex and do not require credentials or modify real playlists. Python 3.9 syntax and browser JavaScript syntax have been checked locally. Live Plex sign-in and two-account sync validation remain required after installation; do not interpret simulated tests as proof of all Plex version behavior.
 
 The CI workflow runs tests on Linux with multiple Python versions. Report reproducible bugs using synthetic playlist/user names and sanitized details. Do not upload credentials, database files, private configuration, or screenshots containing account details.
 
