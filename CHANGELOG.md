@@ -10,6 +10,12 @@ This project uses the version string in `plex.wsgi` as the application version. 
 - Added repository contributor/development guardrails in `AGENTS.md`.
 - Added dedicated third-party and trademark notices, and expanded repository ignore rules.
 - Established a standalone changelog.
+- Updated contributor instructions for the requested delete-and-recreate sync design; application implementation is pending.
+
+## 0.3.4 — 2026-12-21
+
+- Added a limited move-only repair pass after initial destination sync verification, with additional logging. The observed user failure persisted at position 131; do not describe this as a confirmed resolution.
+- The next requested synchronization design is delete-and-recreate, documented as a development requirement in `AGENTS.md` but **not yet implemented in the 0.3.4 application code**.
 
 ## 0.3.3 — 2026-12-21
 
