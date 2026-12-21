@@ -6,6 +6,7 @@ This project uses the version string in `plex.wsgi` as the application version. 
 
 ## Unreleased
 
+- Reorganized the README around installation and everyday use; moved release history into this changelog.
 - Added repository contributor/development guardrails in `AGENTS.md`.
 - Added dedicated third-party and trademark notices, and expanded repository ignore rules.
 - Established a standalone changelog.
