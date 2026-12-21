@@ -15,6 +15,7 @@ Plex Playlist Manager is an independent, Python 3.9-compatible, standard-library
 3. Reproduce the bug with mocked/test data first, where feasible. Identify the actual failure mode before changing unrelated code.
 4. Keep compatibility with Python 3.9 and the existing single-file WSGI deployment. Do not add Flask, PlexAPI, or other runtime dependencies without an explicit decision and updated docs.
 5. Avoid repository-wide rewrites. Make the smallest supportable change and add regression coverage.
+6. Keep the implementation focused on the current requirement. Do not add speculative features, abstractions, or optimizations without a demonstrated need. Prefer clear and predictable behavior.
 
 ## Plex data integrity
 
@@ -23,11 +24,19 @@ Plex Playlist Manager is an independent, Python 3.9-compatible, standard-library
 - Treat smart playlists as read-only in copy/reorder workflows.
 - Write only with the correct authenticated recipient token. Do not substitute the owner's token.
 - Preview must make no playlist writes. Apply operations require explicit confirmation, server-side authorization, CSRF protection, and checks against stale preview state.
-- Preserve the destination playlist object and unrelated playlists. Reject ambiguous same-title matches; do not treat a native share as a destination-owned copy.
+- **Current synchronization contract (supersedes the earlier in-place update design):** The source owner's regular audio playlist is authoritative. If the destination-owned playlist does not exist, create it. If its entire ordered track sequence matches, do nothing. If it differs, explicitly confirm a **delete-and-recreate** operation in the destination user's account. Do not use item moves for copying/syncing.
+- Before deletion, revalidate source and destination, recipient identity, destination ownership, unique exact-title match, and a non-stale preview. Delete only that destination-owned playlist, verify it is absent, then recreate from the complete ordered source track IDs. Verify final title, ownership, count, ordered ratingKeys and intentional duplicates. Never delete source, shared, unowned, ambiguous or unrelated playlists.
+- This approach intentionally does **not** preserve the destination playlist ID, customizations, or recipient edits. On failure after confirmed deletion, report that the destination may be absent/incomplete and do not retry automatically. No automatic backup/temporary playlist/rename workflow is required.
+- Keep all unrelated playlists untouched; never treat a native share or portal invitation as a destination-owned copy.
 - Verify complete destination membership, count, order, and ownership before reporting a successful write.
-- A playlist write may partially succeed. Save recovery information before mutations, log safe diagnostics, and never claim atomicity or auto-rollback.
-- Test large (>200), mixed-artist, reordered, and duplicate-containing playlists. Ensure copying after a shuffle retains the stored sequence.
+- A playlist write may partially succeed. Log safe diagnostics and never claim atomicity or auto-rollback. For delete-and-recreate sync, do not create an unused backup playlist or promise restoration. Retain existing legacy recovery records but do not depend on them for new rebuilds.
+- Test large (>200), mixed-artist, reordered, and duplicate-containing playlists. Ensure copying after a shuffle retains the stored sequence. Specifically test delete verification, target identity, stale preview, deletion failure, creation failure after deletion, and complete post-create verification.
 - **Never run tests against live Plex data or perform a live playlist write without the user's explicit authorization.** Tests should mock Plex API responses.
+
+## Deferred enhancements
+
+- A future opt-in sync mode may preserve tracks added independently by destination users. Implementing it reliably requires tracking prior synchronized state to distinguish recipient additions from source-owner removals. **Do not implement this now.** Current sync is intentionally destructive for an out-of-sync destination and must clearly warn/require confirmation.
+- Do not introduce future merge/preservation logic, background polling, scheduled sync, or automatic retries until explicitly requested.
 
 ## Security
 
