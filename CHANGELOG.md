@@ -14,6 +14,10 @@
 - Stop writing sync recovery records. Existing records remain untouched.
 - Replace obsolete in-place sync tests with mocked deletion, confirmation, pagination, duplicate and failure scenarios.
 
+## 0.3.4
+
+- Added a bounded move-only repair pass for in-place sync. Superseded by 0.4.0.
+
 ## 0.3.3 — 2026-12-21
 
 - Changed destination sync to reconcile existing playlist occurrences in place rather than requiring replacement copies of every track.
@@ -48,7 +52,3 @@
 ## Earlier history
 
 Earlier iterations and experiments predate the 0.3.x community release. Refer to Git commits for their complete history instead of assuming every experiment was a released feature.
-
-## 0.3.4
-
-- Added a bounded move-only repair pass for in-place sync. Superseded by 0.4.0.
