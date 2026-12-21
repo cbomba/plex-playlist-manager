@@ -31,7 +31,7 @@ PUBLIC_URL = SETTINGS.get("public_url", "")
 STATE_DIR = SETTINGS.get("state_dir", "/var/lib/plex-playlist-manager")
 ENABLE_SYNC = SETTINGS.get("enable_sync", False) is True
 PRODUCT = "Plex Playlist Manager"
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 CLIENT_ID = ""
 SESSION_SECONDS = 8 * 3600
 COOKIE = "plex_pm_session"
@@ -119,7 +119,7 @@ def get_playlists(token):
             {
                 "ratingKey": item.attrib.get("ratingKey", ""),
                 "title": item.attrib.get("title", "Untitled"),
-                "tracks": int(item.attrib.get("leafCount", "0")),
+                "tracks": int(item.get("leafCount")) if item.get("leafCount") is not None else None,
                 "duration": int(item.attrib.get("duration", "0")),
                 "smart": is_smart,
             }
@@ -131,53 +131,60 @@ def get_playlists(token):
 
     return playlists
 
-def collection(path, token):
-    """Read complete containers, preserving order and duplicate tracks."""
+def collection(path, token, expected=None):
+    """Advance by actual page length. A server can cap pages below 200."""
     items = []
-    total = None
-    for unused in range(1000):
+    playlist = path.startswith('/playlists/') and path.endswith('/items')
+    total = expected
+    seen = set()
+    while True:
+        start = len(items)
         sep = "&" if "?" in path else "?"
         url = PLEX_URL + path + sep + urllib.parse.urlencode({
-            "X-Plex-Container-Start": len(items), "X-Plex-Container-Size": 200})
+            "X-Plex-Container-Start": start, "X-Plex-Container-Size": 200})
         root = ET.fromstring(request(url, token, "application/xml"))
-        if root.tag != "MediaContainer":
-            raise PlexError("Unexpected Plex response.")
         batch = list(root)
-        if int(root.get("offset", str(len(items)))) != len(items):
-            raise PlexError("Plex returned an inconsistent page.")
-        current_total = int(root.get("totalSize", str(len(batch))))
-        if total is None:
-            total = current_total
-        if current_total != total:
-            raise PlexError("Playlist changed during preview. Try again.")
+        if (root.tag != "MediaContainer" or int(root.get("offset", start)) != start
+                or int(root.get("size", len(batch))) != len(batch)):
+            raise PlexError("Plex returned an inconsistent page offset or size.")
+        for attr in (("totalSize", "leafCount") if playlist else ("totalSize",)):
+            if root.get(attr) is not None:
+                count = int(root.get(attr))
+                if total is not None and total != count:
+                    raise PlexError("Plex count mismatch. Expected %d, received %d." % (total, count))
+                total = count
+        if playlist:
+            for item in batch:
+                entry = item.get('playlistItemID', '')
+                if (item.tag != 'Track' or not item.get('ratingKey', '').isdigit()
+                        or not entry.isdigit() or entry in seen):
+                    raise PlexError('Invalid or repeated playlist entry. Reload and try again.')
+                seen.add(entry)
         items.extend(batch)
+        if total is None:
+            if not playlist or not batch:
+                return items
+            # No totals anywhere. Probe even after a short page.
+            continue
         if len(items) == total:
             return items
         if not batch or len(items) > total:
-            raise PlexError("Plex returned an incomplete collection.")
-    raise PlexError("Plex collection is too large to preview.")
+            raise PlexError("Incomplete Plex collection. Expected %d, retrieved %d." % (total, len(items)))
 
-def playlist_keys(key, token):
-    if not str(key).isdigit():
-        raise PlexError("Invalid playlist ID.")
-    items = collection("/playlists/%s/items" % key, token)
-    if any(item.tag != "Track" or not item.get("ratingKey", "").isdigit()
-           for item in items):
-        raise PlexError("Playlist contains unsupported or unidentified items.")
-    return [item.get("ratingKey") for item in items]
+
+def playlist_keys(key, token, expected=None):
+    return keys_of(read_target_items(key, token, expected))
+
 
 def fingerprint(title, keys, target_id, other):
     payload = json.dumps([title, keys, target_id, other], separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
-def read_target_items(key, token):
-    items = collection("/playlists/%s/items" % key, token)
-    if any(i.tag != "Track" or not i.get("ratingKey", "").isdigit()
-           or not i.get("playlistItemID", "").isdigit() for i in items):
-        raise PlexError("Destination entries do not have valid track and playlist item IDs.")
-    if len({i.get("playlistItemID") for i in items}) != len(items):
-        raise PlexError("Destination playlist item IDs are ambiguous.")
-    return items
+def read_target_items(key, token, expected=None):
+    if not str(key).isdigit():
+        raise PlexError("Invalid playlist ID.")
+    return collection("/playlists/%s/items" % key, token, expected)
+
 
 def keys_of(items):
     return [i.get("ratingKey") for i in items]
@@ -459,9 +466,9 @@ def publish(store, session, token, key, recipients):
         raise AppError('Choose people from the available member list.', 403)
     with store.locked():
         playlist = owned_playlist(key, token)
-        keys = playlist_keys(key, token)
-        if not keys or len(keys) > 10000:
-            raise AppError('Share a playlist containing between 1 and 10,000 tracks.')
+        keys = playlist_keys(key, token, playlist['tracks'])
+        if not keys:
+            raise AppError('Share a playlist containing at least one track.')
         existing = store.db.execute('SELECT id FROM shares WHERE owner=? AND source=?',
                                     (session['user_id'], key)).fetchone()
         sid = existing[0] if existing else secrets.token_urlsafe(18)
@@ -516,8 +523,8 @@ def destination_state(share, keys, token):
         raise AppError('Invalid destination playlist ID.')
     if target == share['source']:
         raise AppError('Destination resolved to the publisher playlist. Sync blocked.', 403)
-    old = read_target_items(target, token) if target else []
-    if matches and matches[0].get('tracks', len(old)) != len(old):
+    old = read_target_items(target, token, matches[0].get("tracks")) if target else []
+    if matches and matches[0].get('tracks') not in (None, len(old)):
         raise AppError('Incomplete destination playlist.')
     status = 'CREATE' if target is None else ('UP TO DATE' if keys == keys_of(old) else 'UPDATE')
     for offset in range(0, len(keys), 100):
@@ -587,7 +594,7 @@ def write_copy(share, keys, target, old, status, token):
             target = add_tracks(None, keys, token, MACHINE, share['title'])
         else:
             add_tracks(target, keys, token, MACHINE)
-            combined = read_target_items(target, token)
+            combined = read_target_items(target, token, len(old)+len(keys))
             if (keys_of(combined) != keys_of(old) + keys or
                     [i.get('playlistItemID') for i in combined[:len(old)]] != [i.get('playlistItemID') for i in old]):
                 raise AppError('Appended tracks could not be verified; original entries were not removed.')
@@ -596,8 +603,8 @@ def write_copy(share, keys, target, old, status, token):
                         token, method='DELETE', write=True)
         listed = destination_matches(share, token)
         if (len(listed) != 1 or listed[0]['smart'] or listed[0]['ratingKey'] != target
-                or target == share['source'] or listed[0].get('tracks', len(keys)) != len(keys)
-                or playlist_keys(target, token) != keys):
+                or target == share['source'] or listed[0].get('tracks') not in (None, len(keys))
+                or playlist_keys(target, token, len(keys)) != keys):
             raise AppError('Final track order could not be verified.')
         return {'status': 'CREATED' if status == 'CREATE' else 'UPDATED',
                 'detail': 'Verified %s tracks in the destination account.' % len(keys)}
@@ -657,8 +664,8 @@ def direct_copy(store, session, user, owner_token, data):
     with store.locked():
         check_reorder(store, user['id'], key)
         source = owned_playlist(key, owner_token)
-        keys = playlist_keys(key, owner_token)
-        if not keys or len(keys) != source['tracks']:
+        keys = playlist_keys(key, owner_token, source['tracks'])
+        if not keys:
             raise AppError('Empty or incomplete source. Refresh and try again.')
         token = recipient_token(session, owner_token, uid)
         share = dict(id=key, title=source['title'], source=key, revision='direct', direct=True)
@@ -770,8 +777,8 @@ def reorder(store, session, token, data):
         with db:
             db.execute('INSERT OR REPLACE INTO shuffle_state VALUES (?,?)', (scope, json.dumps(state)))
     playlist = owned_playlist(key, token)
-    items = read_target_items(key, token)
-    if len(items) != playlist['tracks']:
+    items = read_target_items(key, token, playlist['tracks'])
+    if playlist['tracks'] not in (None, len(items)):
         raise AppError('Playlist changed or returned incomplete data. Reload and try again.', 409)
     pairs = {i.get('playlistItemID'): i.get('ratingKey') for i in items}
     current = list(pairs)
@@ -806,7 +813,7 @@ def reorder(store, session, token, data):
                                 original=current, pairs=pairs, target=target, undo=undo)
         save()
         return dict(ticket=ticket, current=[info[k] for k in current[:25]],
-                    proposed=[info[k] for k in target[:25]], count=len(items),
+                    proposed=[info[k] for k in target[:25]], count=len(items), retrieved=len(items), included=len(target),
                     moves=len(moves(current, target)), undo=undo)
     if not ENABLE_SYNC:
         raise AppError('Playlist writes are disabled.', 403)
@@ -826,7 +833,7 @@ def reorder(store, session, token, data):
             if plan['undo']:
                 state.pop('job', None)
                 save()
-            return dict(done=True, message='Already in the proposed order. No changes made.')
+            return dict(done=True, verified=len(current), message='Already in the proposed order. No changes made.')
         if not plan['undo']:
             state['backup'] = dict(order=current[:], pairs=pairs)
         job = state['job'] = dict(ticket=ticket, session=session['id'], expected=current[:],
@@ -849,7 +856,7 @@ def reorder(store, session, token, data):
             current.insert(current.index(anchor)+1 if anchor else 0, entry)
             if time.monotonic() >= deadline:
                 break
-        actual = read_target_items(key, token)
+        actual = read_target_items(key, token, len(current))
         observed = {i.get('playlistItemID'): i.get('ratingKey') for i in actual}
         if observed != pairs or list(observed) != current:
             raise AppError('Plex returned an unexpected order or changed entries.')
@@ -858,7 +865,7 @@ def reorder(store, session, token, data):
             if job['undo']:
                 del state['backup']
             save()
-            return dict(done=True, message='Original order restored and verified.' if job['undo']
+            return dict(done=True, verified=len(current), message='Original order restored and verified.' if job['undo']
                         else 'Shuffle saved and verified. All %d entries preserved.' % len(current))
         job.update(expected=current, until=time.time()+120)
         save()
@@ -983,19 +990,21 @@ function shufflePanel(p, row) {
                 message.textContent='No changes made.'; return;
             }
             const fields={playlist:p.ratingKey,ticket:plan.ticket,confirmed:true};
+            const counts=summary(plan), totalMoves=plan.moves;
+            status.textContent=counts+' · Starting '+totalMoves+' moves. Keep this page open.';
             plan=null; apply.hidden=true;
             try {
                 let action='shuffle_apply';
                 while(true) {
-                    status.textContent='Saving in Plex. Keep this page open…';
+
                     const result=await api(action,fields);
                     if(result.done) {
                         orders.replaceChildren();
-                        status.textContent=message.textContent=result.message;
+                        status.textContent=message.textContent=counts+' · '+result.verified+' tracks verified · '+result.message;
                         return;
                     }
                     action='shuffle_continue';
-                    message.textContent=result.remaining+' moves left. Keep this page open.';
+                    message.textContent=counts+' · '+(totalMoves-result.remaining)+' of '+totalMoves+' moves complete. Keep this page open.';
                     status.textContent=message.textContent;
                 }
             } catch(e) {
@@ -1003,13 +1012,16 @@ function shufflePanel(p, row) {
                 throw e;
             }
         });
+        function summary(data) {
+            return data.count+' total tracks · '+data.retrieved+' retrieved · '+data.included+' included';
+        }
         async function generate() {
             apply.hidden=true; plan=null; orders.replaceChildren();
             status.textContent='Reading playlist…';
             try {
                 plan=await api('shuffle_preview',{playlist:p.ratingKey,method:undo?'undo':method.value});
             } catch(e) { status.textContent=e.message; throw e; }
-            status.textContent=plan.count+' entries · '+plan.moves+' moves · Showing first '+plan.current.length+'. '+(plan.moves?'':'Order already matches.');
+            status.textContent=summary(plan)+' · '+plan.moves+' moves · Showing first '+plan.current.length+'. '+(plan.moves?'':'Order already matches.');
             for(const [label,tracks] of [['Current',plan.current],['Proposed',plan.proposed]]) {
                 const list=document.createElement('ol'), heading=document.createElement('strong');
                 heading.textContent=label;
@@ -1038,7 +1050,7 @@ async function load() {
     const mine = document.getElementById('mine'); mine.replaceChildren();
     if (!data.mine.length) mine.textContent='No audio playlists found in your account.';
     data.mine.forEach(p => {
-        const row = card(p.title, p.tracks + ' tracks' + (p.smart ? ' · Smart playlist (sharing unavailable)' : ''));
+        const row = card(p.title, (p.tracks ?? 'Unknown') + ' tracks' + (p.smart ? ' · Smart playlist (sharing unavailable)' : ''));
         if(p.share_id) {
             const audience=document.createElement('p');
             audience.textContent=p.recipients.length ? 'Portal invitation: '+p.recipients.map(r=>r.name).join(', ') : 'Choose recipients — visible only to you until selected.';

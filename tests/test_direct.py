@@ -17,7 +17,7 @@ class Direct(unittest.TestCase):
         if ticket:
             data.update(action='copy_apply', ticket=ticket, confirmed=True)
         with self.transport(), patch.object(app, 'recipient_token', return_value='recipient'), \
-                patch.object(app, 'playlist_keys', side_effect=lambda k,t:
+                patch.object(app, 'playlist_keys', side_effect=lambda k,t,expected=None:
                     self.keys[:] if t=='owner' else app.keys_of(self.items)):
             return app.direct_copy(self.store,self.user,dict(id='1',server_owner=owner),'owner',data)
 

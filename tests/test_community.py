@@ -42,7 +42,7 @@ class CommunityTests(unittest.TestCase):
         if token=='recipient':
             return [] if self.target is None else [dict(ratingKey=self.target,title='Concert',smart=False)]
         return self.playlists
-    def collection(self,path,token):
+    def collection(self,path,token,expected=None):
         self.assertEqual(token,'recipient')
         if path.startswith('/library/metadata/'):
             return [] if self.hidden else self.tracks(path.rsplit('/',1)[-1].split(','))
@@ -303,7 +303,7 @@ class CommunityTests(unittest.TestCase):
         self.assertEqual({p['id'] for p in people},{'2','3','4'})
         self.assertNotIn('SECRET',json.dumps(people));self.assertEqual(warning,'')
     def test_pagination_order(self):
-        pages=[b'<MediaContainer totalSize="3" offset="0"><Track ratingKey="10"/><Track ratingKey="10"/></MediaContainer>',b'<MediaContainer totalSize="3" offset="2"><Track ratingKey="20"/></MediaContainer>']
+        pages=[b'<MediaContainer totalSize="3" offset="0"><Track ratingKey="10" playlistItemID="20758"/><Track ratingKey="10" playlistItemID="20759"/></MediaContainer>',b'<MediaContainer totalSize="3" offset="2"><Track ratingKey="20" playlistItemID="20760"/></MediaContainer>']
         with patch.object(app,'request',side_effect=pages):self.assertEqual(app.playlist_keys('100','token'),['10','10','20'])
 
 if __name__=='__main__':unittest.main()

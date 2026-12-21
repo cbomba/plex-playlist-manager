@@ -2,6 +2,12 @@
 
 Sign in with Plex, see your own audio playlists, share selected playlists with specific members of the same Plex server, and pull shared playlists into your own account. Python 3.9-compatible WSGI application using only the standard library, designed for Synology Web Station.
 
+## Complete playlist reads in 0.3.2
+
+Shuffle, undo, snapshot publishing, destination comparisons and copy verification use one playlist reader. Pages request 200 entries via X-Plex-Container-Start and X-Plex-Container-Size. The next offset advances by the actual number returned. The reader checks size and offset where present and reconciles totalSize and leafCount with the expected count. If no count is available it reads until an empty page. Inconsistent counts, early empty pages and repeated playlistItemIDs stop processing. Repeated ratingKeys with distinct entry IDs are preserved.
+
+The preview shows 25 entries per column and reports full counts. Keep the tab open through all move batches. Progress counts moves, which can be fewer than tracks. Final verification compares every ordered playlistItemID and its ratingKey. On interruption inspect the playlist before using Undo Last Shuffle. Refresh older portal snapshots manually to replace any incomplete saved data.
+
 ## Direct destination copies in 0.3.1
 
 With writes enabled, sign in as the Plex server owner. In My playlists choose **Choose recipients** or **Manage recipients**, check people, then **Preview Plex copy / sync**. Review each destination and confirm individually. No recipient login to this portal is required. **Save portal invitation only** retains the optional snapshot and pull workflow. Previous invitations do not trigger any automatic copies.
@@ -111,7 +117,7 @@ Keep this early release on a trusted network or VPN until real-account testing i
 
 Only regular audio playlists from the same server are supported. Recipients must have access to every referenced track. Exact title matches determine the destination; an UPDATE explicitly replaces that matching playlist's contents. Multiple matches and smart destinations are rejected. Artwork, descriptions, filters, and playlist sharing rules are not copied.
 
-Shared snapshots contain 1–10,000 tracks. Smart and empty playlists cannot be published. Changes in the source Plex playlist are not live until its owner refreshes the snapshot. This is manual pull syncing, not a subscription or scheduled mirror.
+Smart and empty playlists cannot be published. Changes in the source Plex playlist are not live until its owner refreshes the snapshot. This is manual pull syncing, not a subscription or scheduled mirror.
 
 Updates append and verify the requested tracks before removing original playlist item IDs, preserving destination playlist identity. The final ordered list, including duplicates, is verified. Plex does not offer a transaction: a write failure can leave partial changes and reports **CHECK REQUIRED**. Inspect your destination playlist and run a fresh preview before retrying. No automatic write retries or rollback occur. A host file lock serializes app writes and publication changes; it cannot lock out edits made in another Plex client.
 
@@ -121,7 +127,7 @@ Updates append and verify the requested tracks before removing original playlist
 python3 -m unittest discover -s tests -v
 ```
 
-60 automated tests cover signed-out access, session expiry/rotation, PIN state, CSRF, exact origin, server/library membership, account isolation, ownership, publication, signed previews, replay/staleness, create/update, duplicate ordering, pagination and partial failures. Tests simulate Plex and do not require credentials or modify real playlists. Python 3.9 syntax and browser JavaScript syntax have been checked locally. Live Plex sign-in and two-account sync validation remain required after installation; do not interpret simulated tests as proof of all Plex version behavior.
+63 automated tests cover signed-out access, session expiry/rotation, PIN state, CSRF, exact origin, server/library membership, account isolation, ownership, publication, signed previews, replay/staleness, create/update, duplicate ordering, pagination and partial failures. Tests simulate Plex and do not require credentials or modify real playlists. Python 3.9 syntax and browser JavaScript syntax have been checked locally. Live Plex sign-in and two-account sync validation remain required after installation; do not interpret simulated tests as proof of all Plex version behavior.
 
 The CI workflow runs tests on Linux with multiple Python versions. Report reproducible bugs using synthetic playlist/user names and sanitized details. Do not upload credentials, database files, private configuration, or screenshots containing account details.
 
