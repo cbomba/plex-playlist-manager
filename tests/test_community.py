@@ -44,6 +44,10 @@ class CommunityTests(unittest.TestCase):
         return self.playlists
     def collection(self,path,token,expected=None):
         self.assertEqual(token,'recipient')
+        if path=='/playlists?type=15':
+            return [app.ET.Element('Playlist',title=i['title'],ratingKey=i['ratingKey'],
+                    smart=str(int(i['smart'])),playlistType='audio',leafCount=str(len(self.items)),
+                    owned='1',ownerID='2') for i in self.catalogue(token)]
         if path.startswith('/library/metadata/'):
             return [] if self.hidden else self.tracks(path.rsplit('/',1)[-1].split(','))
         return list(self.items)
@@ -51,20 +55,21 @@ class CommunityTests(unittest.TestCase):
         self.assertEqual(token,'recipient');self.assertTrue(write)
         self.writes.append((method,url,token))
         parsed=app.urllib.parse.urlsplit(url)
-        if parsed.path.endswith('/move'):
-            ids = lambda: [i.get('playlistItemID') for i in self.items]
-            item = self.items.pop(ids().index(parsed.path.split('/')[-2]))
-            after = app.urllib.parse.parse_qs(parsed.query).get('after')
-            self.items.insert(ids().index(after[0])+1 if after else 0, item)
-        elif method=='DELETE':
+        if method=='DELETE':
+            self.assertEqual(parsed.path,'/playlists/'+self.target)
             if self.fail_delete:raise app.PlexError('HTTP 503')
-            self.items=[i for i in self.items if i.get('playlistItemID')!=parsed.path.rsplit('/',1)[-1]]
+            self.target=None
+            self.items=[]
+            self.deleted=True
+            return b''
         else:
             keys=app.urllib.parse.parse_qs(parsed.query)['uri'][0].rsplit('/',1)[-1].split(',')
             if self.corrupt:keys=keys[:-1]
-            if method=='POST':self.target='200'
+            if method=='POST':
+                self.assertIsNone(self.target)
+                self.target='201' if getattr(self,'deleted',False) else '200'
             self.items.extend(self.tracks(keys))
-        return b'<MediaContainer><Playlist ratingKey="200"/></MediaContainer>'
+        return ('<MediaContainer><Playlist ratingKey="%s"/></MediaContainer>'%self.target).encode()
     def transport(self):
         stack=app.contextlib.ExitStack()
         stack.enter_context(patch.object(app,'get_playlists',side_effect=self.catalogue))
@@ -136,14 +141,14 @@ class CommunityTests(unittest.TestCase):
         self.assertEqual(self.writes,[])
     def test_create_preserves_order_duplicates(self):
         with self.transport():
-            result=app.sync_pull(self.store,self.other,'recipient',self.preview()['ticket'])
+            result=app.sync_pull(self.store,self.other,'recipient',self.preview()['ticket'],confirm_delete=True)
         self.assertEqual(result['status'],'CREATED');self.assertEqual(app.keys_of(self.items),self.keys)
         self.assertEqual([w[0] for w in self.writes],['POST'])
-    def test_update_preserves_destination_identity(self):
+    def test_update_recreates_destination(self):
         self.target='200';self.items=self.tracks(['40','30'])
         with self.transport():
-            result=app.sync_pull(self.store,self.other,'recipient',self.preview()['ticket'])
-        self.assertEqual(result['status'],'UPDATED');self.assertEqual(app.keys_of(self.items),self.keys);self.assertEqual(self.target,'200')
+            result=app.sync_pull(self.store,self.other,'recipient',self.preview()['ticket'],confirm_delete=True)
+        self.assertEqual(result['status'],'UPDATED');self.assertEqual(app.keys_of(self.items),self.keys);self.assertEqual(self.target,'201')
     def test_noop_replay(self):
         with self.transport():
             ticket=self.preview()['ticket'];app.sync_pull(self.store,self.other,'recipient',ticket)
@@ -171,21 +176,21 @@ class CommunityTests(unittest.TestCase):
         with self.transport():
             with self.assertRaises(app.AppError):self.preview()
         self.assertEqual(self.writes,[])
-    def test_append_failure_does_not_delete_original(self):
+    def test_incomplete_recreation_is_reported(self):
         self.target='200';self.items=self.tracks(['40']);self.corrupt=True
-        with self.transport():result=app.sync_pull(self.store,self.other,'recipient',self.preview()['ticket'])
-        self.assertEqual(result['status'],'CHECK REQUIRED');self.assertEqual(self.items[0].get('ratingKey'),'40')
-        self.assertNotIn('DELETE',[w[0] for w in self.writes])
+        with self.transport():result=app.sync_pull(self.store,self.other,'recipient',self.preview()['ticket'],confirm_delete=True)
+        self.assertEqual(result['status'],'CHECK REQUIRED');self.assertIn('Original deleted',result['detail'])
+        self.assertEqual([w[0] for w in self.writes],['DELETE','POST'])
     def test_delete_failure_partial(self):
         self.target='200';self.items=self.tracks(['40']);self.fail_delete=True
-        with self.transport():result=app.sync_pull(self.store,self.other,'recipient',self.preview()['ticket'])
+        with self.transport():result=app.sync_pull(self.store,self.other,'recipient',self.preview()['ticket'],confirm_delete=True)
         self.assertEqual(result['status'],'CHECK REQUIRED')
     def test_preview_only_mode(self):
         with self.transport(),patch.object(app,'ENABLE_SYNC',False):
             self.assertNotIn('ticket',self.preview())
             with self.assertRaises(app.AppError):app.sync_pull(self.store,self.other,'recipient','bad')
     def test_smart_destination_blocked(self):
-        with patch.object(app,'get_playlists',return_value=[dict(title='Concert',ratingKey='200',smart=True)]):
+        with patch.object(app,'destination_list',return_value=[app.ET.Element('Playlist',title='Concert',ratingKey='200',playlistType='audio',smart='1')]):
             with self.assertRaises(app.AppError):self.preview()
     def test_own_share_cannot_pull(self):
         with self.assertRaises(app.AppError):app.preview_pull(self.store,self.user,'publisher',self.share_id)

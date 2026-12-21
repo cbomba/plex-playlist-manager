@@ -4,7 +4,6 @@ import base64
 import contextlib
 import contextvars
 import logging
-from collections import Counter, defaultdict, deque
 
 sync_trace = contextvars.ContextVar('sync_trace', default=None)
 sync_log = logging.getLogger('playlist.sync')
@@ -13,7 +12,7 @@ sync_log = logging.getLogger('playlist.sync')
 def trace_response(method, path, status):
     trace = sync_trace.get()
     if trace is not None:
-        if not re.fullmatch(r'/playlists(?:/[0-9]+/items(?:/[0-9]+(?:/move)?)?)?', path):
+        if not re.fullmatch(r'/playlists(?:/[0-9]+(?:/items)?)?', path):
             path = 'other'
         trace['responses'].append((method, path, status))
 
@@ -46,7 +45,7 @@ PUBLIC_URL = SETTINGS.get("public_url", "")
 STATE_DIR = SETTINGS.get("state_dir", "/var/lib/plex-playlist-manager")
 ENABLE_SYNC = SETTINGS.get("enable_sync", False) is True
 PRODUCT = "Plex Playlist Manager"
-VERSION = "0.3.4"
+VERSION = "0.4.0"
 CLIENT_ID = ""
 SESSION_SECONDS = 8 * 3600
 COOKIE = "plex_pm_session"
@@ -68,7 +67,10 @@ def request(url, token=None, accept=None, method="GET", write=False):
         (method == "PUT" and re.fullmatch(r"/playlists/[0-9]+/items/[0-9]+/move", parsed.path)
          and re.fullmatch(r"(after=[0-9]+)?", parsed.query)) or
         (method == "PUT" and re.fullmatch(r"/playlists/[0-9]+/items", parsed.path)) or
-        (method == "DELETE" and re.fullmatch(r"/playlists/[0-9]+/items/[0-9]+", parsed.path))))
+        (method == "DELETE" and token and not parsed.query and not parsed.fragment
+         and re.fullmatch(r"/playlists/[1-9][0-9]*", parsed.path)
+         and sync_trace.get() and sync_trace.get()['stage'] == 'delete'
+         and parsed.path == '/playlists/' + sync_trace.get()['target'])))
     if method != "GET" and not (method == "POST" and home_switch) and not local_write:
         raise PlexError("This Plex write is not permitted.")
     if (parsed.scheme, parsed.netloc) not in {
@@ -170,6 +172,12 @@ def collection(path, token, expected=None):
                 if total is not None and total != count:
                     raise PlexError("Plex count mismatch. Expected %d, received %d." % (total, count))
                 total = count
+        if path == '/playlists?type=15':
+            for item in batch:
+                key = item.get('ratingKey')
+                if not key or key in seen:
+                    raise PlexError('Incomplete or repeated destination playlist page.')
+                seen.add(key)
         if playlist:
             for item in batch:
                 entry = item.get('playlistItemID', '')
@@ -179,7 +187,7 @@ def collection(path, token, expected=None):
                 seen.add(entry)
         items.extend(batch)
         if total is None:
-            if not playlist or not batch:
+            if not batch or (not playlist and path != '/playlists?type=15'):
                 return items
             # No totals anywhere. Probe even after a short page.
             continue
@@ -206,26 +214,32 @@ def read_target_items(key, token, expected=None):
 def keys_of(items):
     return [i.get("ratingKey") for i in items]
 
-def add_tracks(target_id, keys, token, machine, title=None):
+def create_copy(keys, token, share, uid, previous, trace):
     """Bound request URLs; never retry an uncertain write automatically."""
+    target_id = None
     for offset in range(0, len(keys), 100):
         batch = keys[offset:offset + 100]
-        uri = "server://%s/com.plexapp.plugins.library/library/metadata/%s" % (machine, ",".join(batch))
+        uri = "server://%s/com.plexapp.plugins.library/library/metadata/%s" % (MACHINE, ",".join(batch))
         params = {"uri": uri}
         creating = target_id is None
         if creating:
-            params.update(type="audio", title=title, smart=0)
+            params.update(type="audio", title=share["title"], smart=0)
         path = "/playlists" if creating else "/playlists/%s/items" % target_id
-        if sync_trace.get() is not None:
-            sync_trace.get()['submitted'] += len(batch)
+        trace['submitted'] += len(batch)
         data = request(PLEX_URL + path + "?" + urllib.parse.urlencode(params), token,
                        "application/xml", method="POST" if creating else "PUT", write=True)
         if creating:
             root = ET.fromstring(data)
             created = root.find("Playlist")
-            if created is None or not created.get("ratingKey", "").isdigit():
+            if created is None or not re.fullmatch('[1-9][0-9]*', created.get('ratingKey', '')):
                 raise PlexError("Creation response could not be verified. Preview again before retrying.")
             target_id = created.get("ratingKey")
+            trace['created'] = target_id
+            if target_id in (share['source'], previous):
+                raise AppError('Plex returned a protected or reused playlist ID.')
+            if len(keys) > len(batch):
+                verify_listing(share, token, uid, target_id)
+                trace['stage'] = 'append'
     return target_id
 
 def safe_error(exc):
@@ -264,9 +278,6 @@ class Store:
         self.db = sqlite3.connect(path, timeout=5)
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''
-            CREATE TABLE IF NOT EXISTS sync_recovery (
-              id TEXT PRIMARY KEY, created INTEGER, machine TEXT, recipient TEXT,
-              target TEXT, original TEXT, proposed TEXT);
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sessions (
               id TEXT PRIMARY KEY, csrf TEXT NOT NULL, expires INTEGER NOT NULL,
@@ -528,16 +539,49 @@ def pull_state(store, session, token, sid):
     if not store.db.execute('SELECT 1 FROM share_recipients WHERE share_id=? AND user_id=?', (sid,session['user_id'])).fetchone():
         raise AppError('This playlist is not shared with your account.', 403)
     keys = json.loads(share['tracks'])
-    return destination_state(share, keys, token)
+    return destination_state(share, keys, token, session['user_id'])
 
 
-def destination_matches(share, token):
-    return [p for p in get_playlists(token) if p['title'] == share['title']
-            and not (share.get('direct') and p['ratingKey'] == share['source'])]
+def destination_list(token):
+    # User-scoped flat list, including folders' contents and conflicting titles.
+    rows = collection('/playlists?type=15', token)
+    if any(i.tag != 'Playlist' or not i.get('title') or
+           not re.fullmatch('[1-9][0-9]*', i.get('ratingKey', '')) for i in rows):
+        raise AppError('Cannot verify the destination playlist collection.')
+    return rows
 
 
-def destination_state(share, keys, token):
-    matches = destination_matches(share, token)
+def destination_matches(share, token, uid):
+    matches = []
+    for item in destination_list(token):
+        if item.get('title') != share['title']:
+            continue
+        # Plex lists this user's playlists. Reject conflicting ownership metadata.
+        if (item.get('ratingKey') == share['source'] or item.get('playlistType') != 'audio'
+                or item.get('isShared', '0').lower() not in ('0', 'false')
+                or item.get('isOwned', '1').lower() not in ('1', 'true')
+                or item.get('shared', '0').lower() not in ('0', 'false')
+                or item.get('owned', '1').lower() not in ('1', 'true')
+                or item.get('allowEdit', '1').lower() not in ('1', 'true')
+                or any(item.get(k, uid) != uid for k in ('ownerID','ownerId','userID','userId'))):
+            raise AppError('Title conflicts with a shared, protected or unowned playlist.', 403)
+        matches.append(dict(ratingKey=item.get('ratingKey'),
+                            smart=item.get('smart','0').lower() not in ('0','false'),
+                            tracks=int(item.get('leafCount')) if 'leafCount' in item.attrib else None))
+    return matches
+
+
+def verify_listing(share, token, uid, target):
+    matches = destination_matches(share, token, uid)
+    if len(matches) != 1 or matches[0]['smart'] or matches[0]['ratingKey'] != target:
+        raise AppError('Could not verify the unique destination playlist and its ownership.')
+    return matches[0]['tracks']
+
+
+def destination_state(share, keys, token, uid):
+    if not keys or not share['title'] or not all(re.fullmatch('[0-9]+', k) for k in keys):
+        raise AppError('Empty or invalid source playlist.')
+    matches = destination_matches(share, token, uid)
     if len(matches) > 1 or (matches and matches[0]['smart']):
         raise AppError('Your account has duplicate titles or a smart playlist with this title. Rename it before pulling.')
     target = matches[0]['ratingKey'] if matches else None
@@ -558,7 +602,7 @@ def destination_state(share, keys, token):
 
 
 def make_ticket(store, session, share, keys, target, old, copy_to=None):
-    payload = dict(copy_to=copy_to, session=session['id'], user=session['user_id'], share=share['id'], revision=share['revision'],
+    payload = dict(version=VERSION, delete_id=target, copy_to=copy_to, session=session['id'], user=session['user_id'], share=share['id'], revision=share['revision'],
                    machine=MACHINE, expires=int(time.time())+600,
                    fingerprint=fingerprint(share['title'], keys, target, keys_of(old)))
     raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(',', ':')).encode()).decode()
@@ -573,7 +617,7 @@ def verify_ticket(store, session, ticket):
         if not hmac.compare_digest(sig, expected):
             raise ValueError()
         data = json.loads(base64.urlsafe_b64decode(raw))
-        if (data['expires'] < time.time() or data['session'] != session['id'] or
+        if (data.get('version') != VERSION or data['expires'] < time.time() or data['session'] != session['id'] or
                 data['user'] != session['user_id'] or data['machine'] != MACHINE):
             raise ValueError()
         return data
@@ -581,18 +625,25 @@ def verify_ticket(store, session, ticket):
         raise AppError('Preview expired or belongs to another session. Preview again.', 403) from None
 
 
+def copy_preview(keys, old, status):
+    labels = {'CREATE':'Not Copied', 'UPDATE':'Out of Sync', 'UP TO DATE':'Synchronized'}
+    actions = {'CREATE':'Create a new playlist.', 'UP TO DATE':'No changes required.',
+               'UPDATE':'Permanently delete the destination playlist and recreate it with a new Plex ID. '
+                        'All destination customization will be lost. There is no backup if creation fails.'}
+    return dict(status=labels[status], delete_required=status == 'UPDATE',
+                detail='Source: %d tracks. Destination: %d tracks. %s' % (len(keys), len(old), actions[status]))
+
+
 def preview_pull(store, session, token, sid):
     share, keys, target, old, status = pull_state(store, session, token, sid)
-    result = dict(status=status, title=share['title'], publisher=share['name'],
-                  detail='%s shared tracks / %s tracks currently in your matching playlist.' % (len(keys), len(old)))
-    if status == 'UPDATE':
-        result['detail'] += ' Sync replaces your matching playlist contents and order.'
+    result = copy_preview(keys, old, status)
+    result.update(title=share['title'], publisher=share['name'])
     if ENABLE_SYNC and status != 'UP TO DATE':
         result['ticket'] = make_ticket(store, session, share, keys, target, old)
     return result
 
 
-def sync_pull(store, session, token, ticket):
+def sync_pull(store, session, token, ticket, confirm_delete=False):
     if not ENABLE_SYNC:
         raise AppError('Sync is disabled in server configuration.', 403)
     plan = verify_ticket(store, session, ticket)
@@ -607,7 +658,7 @@ def sync_pull(store, session, token, ticket):
             return {'status': status, 'detail': 'Your tracks already match. No changes made.'}
         if fingerprint(share['title'], keys, target, keys_of(old)) != plan['fingerprint']:
             raise AppError('Your playlist changed after preview. Preview again.', 409)
-        return write_copy(share, keys, target, old, status, token, store, session['user_id'])
+        return write_copy(share, keys, target, old, token, session['user_id'], plan, confirm_delete)
 
 
 def mismatch(expected, actual):
@@ -618,130 +669,47 @@ def mismatch(expected, actual):
         return min(len(expected), len(actual)) + 1
 
 
-def reconcile(target, old, keys, token, trace):
-    # Match occurrences, never compare entry IDs between accounts.
-    remaining = Counter(keys)
-    keep, surplus = [], []
-    for item in old:
-        key = item.get('ratingKey')
-        if remaining[key]:
-            keep.append(item)
-            remaining[key] -= 1
-        else:
-            surplus.append(item.get('playlistItemID'))
-    missing = []
-    for key in keys:
-        if remaining[key]:
-            missing.append(key)
-            remaining[key] -= 1
-    if missing:
-        trace['stage'] = 'append'
-        add_tracks(target, missing, token, MACHINE)
-        trace['stage'] = 'check additions'
-        combined = read_target_items(target, token)
-        trace['append_mismatch'] = mismatch(keys_of(old) + missing, keys_of(combined))
-        if trace['append_mismatch'] or any(a.get('playlistItemID') != b.get('playlistItemID')
-                                           for a, b in zip(old, combined)):
-            raise AppError('Plex omitted or changed entries during addition. No removals attempted.')
-        keep.extend(combined[len(old):])
-    by_key = defaultdict(deque)
-    for item in keep:
-        by_key[item.get('ratingKey')].append(item.get('playlistItemID'))
-    desired = [by_key[key].popleft() for key in keys]
-    base = PLEX_URL + '/playlists/%s/items/' % target
-    trace['stage'] = 'move'
-    move_entries(base, token, [i.get('playlistItemID') for i in keep], desired, trace)
-    trace['stage'] = 'remove'
-    for entry in surplus:
-        request(base + entry, token, method='DELETE', write=True)
-        trace['delete_ack'] += 1
-    return desired
-
-
-def move_entries(base, token, current, desired, trace, repair=False):
-    for entry, anchor in moves(current, desired):
-        path = base + entry + '/move' + ('?after=' + anchor if anchor else '')
-        request(path, token, 'application/xml', method='PUT', write=True)
-        trace['moved'] += 1
-        if repair:
-            trace['repair_moves'] += 1
-
-
-def write_copy(share, keys, target, old, status, token, store, uid):
+def write_copy(share, keys, target, old, token, uid, plan, confirm_delete):
+    if target and (confirm_delete is not True or plan.get('delete_id') != target
+                   or target == share['source'] or not token):
+        raise AppError('Explicit deletion confirmation for this destination is required.', 403)
     op = secrets.token_hex(8)
     trace = dict(operation=op, target=target, source_count=len(keys), before=len(old),
-                 after=None, submitted=0, removed=None, moved=0, repair_moves=0, delete_ack=0,
-                 stage='backup', responses=[], first_mismatch=None)
+                 after=None, submitted=0, deleted=False, stage='preflight', responses=[])
     marker = sync_trace.set(trace)
-    original = [(i.get('playlistItemID'), i.get('ratingKey')) for i in old]
-
-    def observe():
-        items = read_target_items(target, token)
-        trace['after'] = len(items)
-        trace['removed'] = len({i for i, k in original} - {i.get('playlistItemID') for i in items})
-        trace['first_mismatch'] = mismatch(keys, keys_of(items))
-        return [(i.get('playlistItemID'), i.get('ratingKey')) for i in items]
-
     try:
-        desired = None
-        if target is None:
-            trace['stage'] = 'create'
-            target = add_tracks(None, keys, token, MACHINE, share['title'])
-            trace['target'] = target
-        else:
-            with store.db:
-                store.db.execute('INSERT INTO sync_recovery VALUES (?,?,?,?,?,?,?)',
-                                 (op, int(time.time()), MACHINE, uid, target,
-                                  json.dumps(original), json.dumps(keys)))
-            desired = reconcile(target, old, keys, token, trace)
+        if target:
+            verify_listing(share, token, uid, target)
+            trace['stage'] = 'delete'
+            request(PLEX_URL + '/playlists/' + target, token, method='DELETE', write=True)
+            trace['stage'] = 'verify deletion'
+            if any(i.get('ratingKey') == target or i.get('title') == share['title']
+                   for i in destination_list(token)):
+                raise AppError('Original ID or matching title still present. Creation stopped.')
+            trace['deleted'] = True
+        trace['stage'] = 'create'
+        created = create_copy(keys, token, share, uid, target, trace)
+        trace['stage'] = 'verify ownership'
+        count = verify_listing(share, token, uid, created)
         trace['stage'] = 'verify entries'
-        actual = observe()
-        # Only repair a stable permutation of the exact retained entries.
-        if (desired and trace['first_mismatch'] and trace['moved']
-                and dict(actual) == dict(zip(desired, keys))):
-            trace['initial_mismatch'] = trace['first_mismatch']
-            if observe() == actual:
-                trace['stage'] = 'repair order'
-                trace['after'] = trace['removed'] = trace['first_mismatch'] = None
-                move_entries(PLEX_URL + '/playlists/%s/items/' % target, token,
-                             [entry for entry, key in actual], desired, trace, repair=True)
-                trace['stage'] = 'verify repaired entries'
-                observe()
-            elif trace['first_mismatch']:
-                raise AppError('Destination changed during verification. Preview again.')
+        actual = playlist_keys(created, token, count)
+        trace['after'] = len(actual)
+        trace['first_mismatch'] = mismatch(keys, actual)
         if trace['first_mismatch']:
             raise AppError('Destination count or order differs at track %d.' % trace['first_mismatch'])
-        trace['stage'] = 'verify ownership'
-        listed = destination_matches(share, token)
-        if (len(listed) != 1 or listed[0]['smart'] or listed[0]['ratingKey'] != target
-                or target == share['source']):
-            raise AppError('Destination identity or ownership check failed.')
-        if listed[0].get('tracks') not in (None, len(keys)):
-            raise AppError('Playlist summary count disagrees with the verified entries.')
-        with store.db:
-            store.db.execute('DELETE FROM sync_recovery WHERE id=?', (op,))
         trace['stage'] = 'verified'
-        return {'status': 'CREATED' if status == 'CREATE' else 'UPDATED',
-                'detail': 'Verified %s tracks in the destination account.' % len(keys)}
+        return dict(status='UPDATED' if target else 'CREATED',
+                    detail='Verified %d tracks in order in the destination account.' % len(keys))
     except Exception as exc:
         reason = str(exc) if isinstance(exc, (PlexError, AppError)) else type(exc).__name__
         trace['reason'] = reason
-        if target and trace['after'] is None:
-            try:
-                observe()
-            except Exception as read_error:
-                trace['read_error'] = type(read_error).__name__
-        return {'status': 'CHECK REQUIRED',
-                'detail': '%s: %s Changes may be partial. Inspect before retrying. Reference %s.'
-                          % (trace['stage'], reason, op)}
+        warning = ('Original deleted. Recreation failed or could not be verified.' if trace['deleted']
+                   else 'Deletion not verified. No replacement attempted.' if target
+                   else 'Creation failed or could not be verified.')
+        return dict(status='CHECK REQUIRED', detail='%s %s: %s Inspect Plex before retrying. Reference %s.'
+                    % (warning, trace['stage'], reason, op))
     finally:
         sync_trace.reset(marker)
-        responses = trace['responses']
-        # Keep individual log lines below typical Apache truncation limits.
-        if len(responses) > 40:
-            for offset in range(0, len(responses), 40):
-                sync_log.warning('sync-http %s %d %s', op, offset, json.dumps(responses[offset:offset+40]))
-            trace['responses'] = len(responses)
         sync_log.warning('sync %s', json.dumps(trace))
 
 
@@ -796,24 +764,22 @@ def direct_copy(store, session, user, owner_token, data):
         uid, key = data.get('recipient'), data.get('playlist')
     with store.locked():
         check_reorder(store, user['id'], key)
+        token = recipient_token(session, owner_token, uid)
         source = owned_playlist(key, owner_token)
         keys = playlist_keys(key, owner_token, source['tracks'])
         if not keys:
             raise AppError('Empty or incomplete source. Refresh and try again.')
-        token = recipient_token(session, owner_token, uid)
         share = dict(id=key, title=source['title'], source=key, revision='direct', direct=True)
-        _, _, target, old, status = destination_state(share, keys, token)
+        _, _, target, old, status = destination_state(share, keys, token, uid)
         check_reorder(store, uid, target)
-        if status == 'UP TO DATE':
-            return dict(status='Synchronized', detail='Verified all %d tracks in order.' % len(keys))
-        if not apply:
-            return dict(status='Not Copied' if not target else 'Out of Sync',
-                        detail=('Create a new playlist' if not target else 'Replace the matching playlist (%d tracks)' % len(old))
-                               + ' with %d tracks.' % len(keys),
-                        ticket=make_ticket(store, session, share, keys, target, old, uid))
+        if not apply or status == 'UP TO DATE':
+            result = copy_preview(keys, old, status)
+            if status != 'UP TO DATE':
+                result['ticket'] = make_ticket(store, session, share, keys, target, old, uid)
+            return result
         if fingerprint(source['title'], keys, target, keys_of(old)) != plan['fingerprint']:
             raise AppError('Source or destination changed. Preview again.', 409)
-        result = write_copy(share, keys, target, old, status, token, store, uid)
+        result = write_copy(share, keys, target, old, token, uid, plan, data.get('confirm_delete'))
         result['status'] = {'CREATED':'Copied','UPDATED':'Synchronized',
                             'CHECK REQUIRED':'Verification Failed'}[result['status']]
         return result
@@ -1212,6 +1178,7 @@ function renderShared() {
         else row.append(button('Preview pull',async () => {
             clearPreview(); const result=await api('preview',{share:p.id});
             document.getElementById('previewText').textContent=result.status+' — '+result.title+' by '+result.publisher+'. '+result.detail;
+            syncButton.textContent=result.delete_required?'Delete and recreate my playlist':'Create in my account';
             ticket=result.ticket || null; syncButton.hidden=!ticket; previewBox.hidden=false;
             previewBox.scrollIntoView({behavior:'smooth',block:'nearest'}); message.textContent='Preview complete. No changes made.';
         }));
@@ -1220,10 +1187,11 @@ function renderShared() {
 }
 syncButton.addEventListener('click', () => run(async () => {
     if(!ticket) return;
+    if(!confirm(document.getElementById('previewText').textContent)) return;
     const reviewed=ticket; ticket=null; syncButton.hidden=true;
     // No automatic retry: a disconnected request might already have written.
     try {
-        const result=await api('sync',{ticket:reviewed});
+        const result=await api('sync',{ticket:reviewed,confirm_delete:true});
         document.getElementById('previewText').textContent=result.status+' — '+result.detail;
         await load(); message.textContent=result.detail;
     } catch(error) { throw new Error(error.message+' A request may have completed. Inspect your Plex playlist and preview again before retrying.'); }
@@ -1242,14 +1210,14 @@ direct.onclick=()=>run(async()=>{
         try {
             const plan=await api('copy_preview',{playlist:source.ratingKey,recipient:person.id});
             detail.textContent=plan.status+' — '+plan.detail;
-            if(plan.ticket) row.append(button('Confirm copy / sync to '+person.name,async()=>{
+            if(plan.ticket) row.append(button((plan.delete_required?'Delete and recreate for ':'Create for ')+person.name,async()=>{
                 if(!confirm(source.title+' → '+person.name+'\n'+plan.detail)) {
                     message.textContent='Cancelled.'; return;
                 }
                 row.querySelector('button').remove();
                 detail.textContent='Copying and verifying…';
                 try {
-                    const result=await api('copy_apply',{ticket:plan.ticket,confirmed:true});
+                    const result=await api('copy_apply',{ticket:plan.ticket,confirmed:true,confirm_delete:plan.delete_required});
                     detail.textContent=result.status+' — '+result.detail;
                 } catch(e) { detail.textContent='Verification Failed — '+e.message+' Preview again before retrying.'; }
                 message.textContent=detail.textContent;
@@ -1387,7 +1355,7 @@ def application(environ, start_response):
                 elif action == 'sync':
                     if not isinstance(data.get('ticket'), str):
                         raise AppError('Preview a shared playlist first.')
-                    result = sync_pull(store, session, token, data['ticket'])
+                    result = sync_pull(store, session, token, data['ticket'], data.get('confirm_delete'))
                 else:
                     raise AppError('Unknown action. The old administrator endpoints are disabled.', 404)
                 body = json.dumps(result)

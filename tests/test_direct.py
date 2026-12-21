@@ -12,10 +12,10 @@ class Direct(unittest.TestCase):
     transport = tc.CommunityTests.transport
     catalogue = tc.CommunityTests.catalogue
 
-    def run_copy(self, ticket=None, owner=True):
+    def run_copy(self, ticket=None, owner=True, confirm_delete=True):
         data = dict(action='copy_preview', playlist='100', recipient='2')
         if ticket:
-            data.update(action='copy_apply', ticket=ticket, confirmed=True)
+            data.update(action='copy_apply', ticket=ticket, confirmed=True, confirm_delete=confirm_delete)
         with self.transport(), patch.object(app, 'recipient_token', return_value='recipient'), \
                 patch.object(app, 'playlist_keys', side_effect=lambda k,t,expected=None:
                     self.keys[:] if t=='owner' else app.keys_of(self.items)):
@@ -32,7 +32,7 @@ class Direct(unittest.TestCase):
         self.assertEqual(plan['status'],'Out of Sync')
         self.assertEqual(self.run_copy(plan['ticket'])['status'],'Synchronized')
         self.assertEqual(app.keys_of(self.items),self.keys)
-        self.assertEqual([m for m,u,t in self.writes].count('POST'),1)
+        self.assertEqual([m for m,u,t in self.writes].count('POST'),2)
         self.assertTrue(all(t=='recipient' and '/100/' not in u for m,u,t in self.writes))
 
     def test_missing_after_post(self):

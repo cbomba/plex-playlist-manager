@@ -2,23 +2,21 @@
 
 Sign in with Plex, see your own audio playlists, share selected playlists with specific members of the same Plex server, and pull shared playlists into your own account. Python 3.9-compatible WSGI application using only the standard library, designed for Synology Web Station.
 
-## 0.3.4 — Verify and repair destination order
+## Sync in 0.4.0
 
-If a confirmed sync moves entries but the resulting order differs, the app reads the full destination again. A matching second read needs no more writes. If both reads show the same incorrect order and every expected destination entry ID still maps to its expected track, the app plans one move-only pass from the observed order. It verifies the entire result again. It never repeats additions or deletions during repair. Logs show initial_mismatch and repair_moves (included in moved). A persistent mismatch retains the recovery record.
+Refresh the page and generate a fresh preview after upgrading. Older confirmations are invalid. Review the exact title, recipient and both track counts.
 
-After a partial sync, upgrade using the file replacement steps below and generate a fresh preview. Confirm only after reviewing the current destination. If track occurrences already match, only order changes are needed. Previous failed operations keep their own recovery records. Avoid simultaneous edits from other Plex clients.
+| Preview | Action |
+| --- | --- |
+| Not Copied | Confirm creation of a new playlist. |
+| Synchronized | No changes required. |
+| Out of Sync | Explicitly confirm permanent deletion and recreation of the destination playlist. |
 
-## 0.3.3 release notes and upgrade
+**Deletion is irreversible.** A replacement gets a new Plex ID and loses custom artwork, metadata and other destination settings. A unique matching title can belong to an independently created playlist. Cancel if the match is unrelated. No temporary copy or sync backup is created. Old recovery records from earlier releases are left untouched.
 
-Direct copies and recipient pulls now reuse matching destination entries. The old update required a second copy of every source entry to coexist with the originals. If Plex accepted a request but skipped existing tracks, verification stopped before deletion. The new update only adds missing occurrences in batches of up to 100, verifies additions, moves destination entries using their own playlistItemIDs and removes surplus IDs. A fresh read compares every ordered ratingKey and checks the destination listing. If Plex omits a required duplicate, the operation stops. A large reorder may exceed a proxy timeout. Check completion before taking any other action.
+The app checks that the old ID and title are absent before creating a replacement. Creation uses ordered batches of up to 100 tracks. The destination user’s playlist list and all track pages must verify successfully, including duplicates. If Plex skips a duplicate or a request fails, the playlist may be absent or incomplete. Inspect Plex and generate a fresh preview before deciding whether to try again. There is no automatic retry or rollback.
 
-For an existing 0.3.2 installation, stop the Web Station app, back up plex.wsgi and the private state directory outside the web root, and replace only plex.wsgi. Retain the installed CONFIG_FILE and PUBLIC_URL settings and file permissions. Start the app, refresh the browser, sign in and preview without confirming. The private database gains a sync_recovery table automatically. To roll back, stop the app, restore the previous WSGI file with its permissions and restart. Keep the database and recovery records. Rolling back code cannot reverse Plex edits.
-
-### Sync diagnostics and manual recovery
-
-Look for the operation reference in the WSGI error log. The sync record includes stage, destination ID, request methods and sanitized paths, HTTP statuses received during the write and verification phase, source and destination counts, submitted additions, acknowledged deletes, observed removals, moves and first differing position (one-based). Missing counts mean the destination could not be read. No URL queries, headers or response bodies are logged. Keep logs private and rotate them.
-
-Before updating an existing playlist, the app commits a private recovery record and removes it only after verified success. After an interruption, stop further changes. Back up community.sqlite3 securely. On a private read-only copy, run `SELECT id,created,machine,recipient,target,original,proposed FROM sync_recovery ORDER BY created DESC;`. Match the reference, server, account and playlist. Original is an ordered JSON array of [playlistItemID, ratingKey] pairs. Proposed contains the desired ratingKeys. Compare the recipient's current entries with the original, restore missing occurrences by ratingKey, reorder retained and restored entries and verify the full original sequence before removing extras. Deleted entry IDs cannot be restored. Recovery requires access to the media and manual intervention. Recovery records are never automatically restored. Retain unresolved records securely and purge resolved records according to your privacy policy.
+For an existing installation stop the Web Station app, retain the existing CONFIG_FILE and PUBLIC_URL settings and permissions, replace only plex.wsgi and restart. No new dependencies or database migration are required. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Complete playlist reads in 0.3.2
 
@@ -66,7 +64,7 @@ A user's first visit shows a sign-in page. After signing in:
 2. **Choose recipients…** opens a recipient picker; **Save portal invitation only** publishes or refreshes the snapshot for the selected people. **Remove invitation** removes it from the catalogue; already imported copies remain.
 3. **Portal invitations** shows snapshots addressed to you plus your own shares and recipient lists.
 4. **Preview pull** compares a snapshot with a playlist of the same title in the signed-in user's account.
-5. **Sync to my account** creates a playlist or replaces their existing matching playlist's tracks and order. It never writes to the publisher's account.
+5. **Create in my account** creates a copy. **Delete and recreate my playlist** requires explicit confirmation. It never writes to the publisher's account.
 
 ## Requirements
 
@@ -133,11 +131,11 @@ Keep this early release on a trusted network or VPN until real-account testing i
 
 ## Sync behavior and limits
 
-Only regular audio playlists from the same server are supported. Recipients must have access to every referenced track. Exact title matches determine the destination; an UPDATE explicitly replaces that matching playlist's contents. Multiple matches and smart destinations are rejected. Artwork, descriptions, filters, and playlist sharing rules are not copied.
+Only regular audio playlists from the same server are supported. Recipients must have access to every referenced track. Exact title matches determine the destination; an update deletes and recreates that matching playlist. Multiple matches and smart destinations are rejected. Artwork, descriptions, filters, and playlist sharing rules are not copied.
 
 Smart and empty playlists cannot be published. Changes in the source Plex playlist are not live until its owner refreshes the snapshot. This is manual pull syncing, not a subscription or scheduled mirror.
 
-Updates preserve the destination playlist object and reuse matching occurrences. The final ordered list, including duplicates, is verified. Plex does not offer a transaction: a write failure can leave partial changes and reports **CHECK REQUIRED**. Inspect your destination playlist and run a fresh preview before retrying. Failed HTTP writes are never retried automatically. There is no automatic rollback. A host file lock serializes app writes and publication changes; it cannot lock out edits made in another Plex client.
+Updates delete and recreate the matching playlist. The final ordered list, including duplicates, is verified. Plex does not offer a transaction: a write failure can leave partial changes and reports **CHECK REQUIRED**. Inspect your destination playlist and run a fresh preview before retrying. Failed HTTP writes are never retried automatically. There is no automatic rollback. A host file lock serializes app writes and publication changes; it cannot lock out edits made in another Plex client.
 
 ## Tests and release status
 
@@ -145,7 +143,7 @@ Updates preserve the destination playlist object and reuse matching occurrences.
 python3 -m unittest discover -s tests -v
 ```
 
-73 automated tests cover signed-out access, session expiry/rotation, PIN state, CSRF, exact origin, server/library membership, account isolation, ownership, publication, signed previews, replay/staleness, create/update, duplicate ordering, pagination and partial failures. Tests simulate Plex and do not require credentials or modify real playlists. Python 3.9 syntax and browser JavaScript syntax have been checked locally. Live Plex sign-in and two-account sync validation remain required after installation; do not interpret simulated tests as proof of all Plex version behavior.
+Automated tests cover signed-out access, session expiry/rotation, PIN state, CSRF, exact origin, server/library membership, account isolation, ownership, publication, signed previews, replay/staleness, create/update, duplicate ordering, pagination and partial failures. Tests simulate Plex and do not require credentials or modify real playlists. Python 3.9 syntax and browser JavaScript syntax have been checked locally. Live Plex sign-in and two-account sync validation remain required after installation; do not interpret simulated tests as proof of all Plex version behavior.
 
 The CI workflow runs tests on Linux with multiple Python versions. Report reproducible bugs using synthetic playlist/user names and sanitized details. Do not upload credentials, database files, private configuration, or screenshots containing account details.
 
