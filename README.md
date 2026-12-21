@@ -2,6 +2,15 @@
 
 Sign in with Plex, see your own audio playlists, share selected playlists with specific members of the same Plex server, and pull shared playlists into your own account. Python 3.9-compatible WSGI application using only the standard library, designed for Synology Web Station.
 
+## Repository documentation
+
+- [README](README.md): installation, security, features, sync behavior and recovery.
+- [CHANGELOG](CHANGELOG.md): versioned changes and release history.
+- [AGENTS](AGENTS.md): development guardrails for contributors and Codex.
+- [LICENSE](LICENSE): MIT license for project-authored code.
+- [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md): third-party references, license considerations and trademark disclaimer.
+- [Configuration example](config.example.json): placeholder-only configuration. Keep your actual configuration private.
+
 ## 0.3.3 release notes and upgrade
 
 Direct copies and recipient pulls now reuse matching destination entries. The old update required a second copy of every source entry to coexist with the originals. If Plex accepted a request but skipped existing tracks, verification stopped before deletion. The new update only adds missing occurrences in batches of up to 100, verifies additions, moves destination entries using their own playlistItemIDs and removes surplus IDs. A fresh read compares every ordered ratingKey and checks the destination listing. If Plex omits a required duplicate, the operation stops. A large reorder may exceed a proxy timeout. Check completion before taking any other action.
@@ -148,6 +157,8 @@ The CI workflow runs tests on Linux with multiple Python versions. Report reprod
 The installer prints a private backup location for the previous `plex.wsgi`. Restoring a pre-community version reintroduces the old unauthenticated administrator interface, so keep it restricted to administrators. App rollback does not undo Plex playlist changes. The private SQLite database contains published snapshots and sessions; back it up securely before changing releases or removing it.
 
 ## License and attribution
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party references and licensing review notes. See [AGENTS.md](AGENTS.md) for ongoing repository and security guardrails.
 
 [MIT](LICENSE), copyright 2026 cbomba. This independent project is not affiliated with or endorsed by Plex or Synology. Product names belong to their respective owners. No Plex logo, third-party assets or external runtime packages are bundled. The app uses Python's standard library, embedded JavaScript and CSS, and the [Plex HTTP API](https://developer.plex.tv/pms/). The GitHub Actions checkout and setup-python actions are CI tools only.
 
