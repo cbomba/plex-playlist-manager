@@ -2,6 +2,18 @@
 
 Sign in with Plex, see your own audio playlists, share selected playlists with specific members of the same Plex server, and pull shared playlists into your own account. Python 3.9-compatible WSGI application using only the standard library, designed for Synology Web Station.
 
+## 0.3.3 release notes and upgrade
+
+Direct copies and recipient pulls now reuse matching destination entries. The old update required a second copy of every source entry to coexist with the originals. If Plex accepted a request but skipped existing tracks, verification stopped before deletion. The new update only adds missing occurrences in batches of up to 100, verifies additions, moves destination entries using their own playlistItemIDs and removes surplus IDs. A fresh read compares every ordered ratingKey and checks the destination listing. If Plex omits a required duplicate, the operation stops. A large reorder may exceed a proxy timeout. Check completion before taking any other action.
+
+For an existing 0.3.2 installation, stop the Web Station app, back up plex.wsgi and the private state directory outside the web root, and replace only plex.wsgi. Retain the installed CONFIG_FILE and PUBLIC_URL settings and file permissions. Start the app, refresh the browser, sign in and preview without confirming. The private database gains a sync_recovery table automatically. To roll back, stop the app, restore the previous WSGI file with its permissions and restart. Keep the database and recovery records. Rolling back code cannot reverse Plex edits.
+
+### Sync diagnostics and manual recovery
+
+Look for the operation reference in the WSGI error log. The sync record includes stage, destination ID, request methods and sanitized paths, HTTP statuses received during the write and verification phase, source and destination counts, submitted additions, acknowledged deletes, observed removals, moves and first differing position (one-based). Missing counts mean the destination could not be read. No URL queries, headers or response bodies are logged. Keep logs private and rotate them.
+
+Before updating an existing playlist, the app commits a private recovery record and removes it only after verified success. After an interruption, stop further changes. Back up community.sqlite3 securely. On a private read-only copy, run `SELECT id,created,machine,recipient,target,original,proposed FROM sync_recovery ORDER BY created DESC;`. Match the reference, server, account and playlist. Original is an ordered JSON array of [playlistItemID, ratingKey] pairs. Proposed contains the desired ratingKeys. Compare the recipient's current entries with the original, restore missing occurrences by ratingKey, reorder retained and restored entries and verify the full original sequence before removing extras. Deleted entry IDs cannot be restored. Recovery requires access to the media and manual intervention. There is no automatic retry or restore. Retain unresolved records securely and purge resolved records according to your privacy policy.
+
 ## Complete playlist reads in 0.3.2
 
 Shuffle, undo, snapshot publishing, destination comparisons and copy verification use one playlist reader. Pages request 200 entries via X-Plex-Container-Start and X-Plex-Container-Size. The next offset advances by the actual number returned. The reader checks size and offset where present and reconciles totalSize and leafCount with the expected count. If no count is available it reads until an empty page. Inconsistent counts, early empty pages and repeated playlistItemIDs stop processing. Repeated ratingKeys with distinct entry IDs are preserved.
@@ -119,7 +131,7 @@ Only regular audio playlists from the same server are supported. Recipients must
 
 Smart and empty playlists cannot be published. Changes in the source Plex playlist are not live until its owner refreshes the snapshot. This is manual pull syncing, not a subscription or scheduled mirror.
 
-Updates append and verify the requested tracks before removing original playlist item IDs, preserving destination playlist identity. The final ordered list, including duplicates, is verified. Plex does not offer a transaction: a write failure can leave partial changes and reports **CHECK REQUIRED**. Inspect your destination playlist and run a fresh preview before retrying. No automatic write retries or rollback occur. A host file lock serializes app writes and publication changes; it cannot lock out edits made in another Plex client.
+Updates preserve the destination playlist object and reuse matching occurrences. The final ordered list, including duplicates, is verified. Plex does not offer a transaction: a write failure can leave partial changes and reports **CHECK REQUIRED**. Inspect your destination playlist and run a fresh preview before retrying. No automatic write retries or rollback occur. A host file lock serializes app writes and publication changes; it cannot lock out edits made in another Plex client.
 
 ## Tests and release status
 
@@ -127,12 +139,16 @@ Updates append and verify the requested tracks before removing original playlist
 python3 -m unittest discover -s tests -v
 ```
 
-63 automated tests cover signed-out access, session expiry/rotation, PIN state, CSRF, exact origin, server/library membership, account isolation, ownership, publication, signed previews, replay/staleness, create/update, duplicate ordering, pagination and partial failures. Tests simulate Plex and do not require credentials or modify real playlists. Python 3.9 syntax and browser JavaScript syntax have been checked locally. Live Plex sign-in and two-account sync validation remain required after installation; do not interpret simulated tests as proof of all Plex version behavior.
+68 automated tests cover signed-out access, session expiry/rotation, PIN state, CSRF, exact origin, server/library membership, account isolation, ownership, publication, signed previews, replay/staleness, create/update, duplicate ordering, pagination and partial failures. Tests simulate Plex and do not require credentials or modify real playlists. Python 3.9 syntax and browser JavaScript syntax have been checked locally. Live Plex sign-in and two-account sync validation remain required after installation; do not interpret simulated tests as proof of all Plex version behavior.
 
 The CI workflow runs tests on Linux with multiple Python versions. Report reproducible bugs using synthetic playlist/user names and sanitized details. Do not upload credentials, database files, private configuration, or screenshots containing account details.
 
 ## Rollback
 
-The installer prints a private backup location for the previous `plex.wsgi`. Restoring that file reintroduces the old unauthenticated administrator interface, so keep it restricted to administrators. App rollback does not undo Plex playlist changes. The private SQLite database contains published snapshots and sessions; back it up securely before changing releases or removing it.
+The installer prints a private backup location for the previous `plex.wsgi`. Restoring a pre-community version reintroduces the old unauthenticated administrator interface, so keep it restricted to administrators. App rollback does not undo Plex playlist changes. The private SQLite database contains published snapshots and sessions; back it up securely before changing releases or removing it.
 
-MIT licensed. Independent project, not affiliated with Plex or Synology. The playlist HTTP operations were cross-checked against the [PlexAPI playlist source](https://python-plexapi.readthedocs.io/en/latest/_modules/plexapi/playlist.html); PlexAPI is not a runtime dependency.
+## License and attribution
+
+[MIT](LICENSE), copyright 2026 cbomba. This independent project is not affiliated with or endorsed by Plex or Synology. Product names belong to their respective owners. No Plex logo, third-party assets or external runtime packages are bundled. The app uses Python's standard library, embedded JavaScript and CSS, and the [Plex HTTP API](https://developer.plex.tv/pms/). The GitHub Actions checkout and setup-python actions are CI tools only.
+
+The [Python-PlexAPI playlist implementation](https://python-plexapi.readthedocs.io/en/latest/_modules/plexapi/playlist.html) was consulted for protocol behavior. Python-PlexAPI is copyright Michael Shepanski, [BSD-3-Clause](https://github.com/pushingkarmaorg/python-plexapi/blob/master/LICENSE.txt). This project implements its own HTTP client and does not distribute that library.

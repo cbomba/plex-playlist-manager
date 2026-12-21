@@ -2,6 +2,21 @@
 import bisect, heapq
 import base64
 import contextlib
+import contextvars
+import logging
+from collections import Counter, defaultdict, deque
+
+sync_trace = contextvars.ContextVar('sync_trace', default=None)
+sync_log = logging.getLogger('playlist.sync')
+
+
+def trace_response(method, path, status):
+    trace = sync_trace.get()
+    if trace is not None:
+        if not re.fullmatch(r'/playlists(?:/[0-9]+/items(?:/[0-9]+(?:/move)?)?)?', path):
+            path = 'other'
+        trace['responses'].append((method, path, status))
+
 import fcntl
 import hashlib
 import hmac
@@ -31,7 +46,7 @@ PUBLIC_URL = SETTINGS.get("public_url", "")
 STATE_DIR = SETTINGS.get("state_dir", "/var/lib/plex-playlist-manager")
 ENABLE_SYNC = SETTINGS.get("enable_sync", False) is True
 PRODUCT = "Plex Playlist Manager"
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 CLIENT_ID = ""
 SESSION_SECONDS = 8 * 3600
 COOKIE = "plex_pm_session"
@@ -77,8 +92,10 @@ def request(url, token=None, accept=None, method="GET", write=False):
                                  data=b"" if method == "POST" else None)
     try:
         with urllib.request.build_opener(NoRedirect).open(req, timeout=15) as response:
+            trace_response(method, parsed.path, response.status)
             return response.read()
     except urllib.error.HTTPError as exc:
+        trace_response(method, parsed.path, exc.code)
         raise PlexError("Plex returned HTTP %s." % exc.code) from None
     except Exception:
         raise PlexError("Could not reach Plex. Check connectivity and account access.") from None
@@ -199,6 +216,8 @@ def add_tracks(target_id, keys, token, machine, title=None):
         if creating:
             params.update(type="audio", title=title, smart=0)
         path = "/playlists" if creating else "/playlists/%s/items" % target_id
+        if sync_trace.get() is not None:
+            sync_trace.get()['submitted'] += len(batch)
         data = request(PLEX_URL + path + "?" + urllib.parse.urlencode(params), token,
                        "application/xml", method="POST" if creating else "PUT", write=True)
         if creating:
@@ -245,6 +264,9 @@ class Store:
         self.db = sqlite3.connect(path, timeout=5)
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''
+            CREATE TABLE IF NOT EXISTS sync_recovery (
+              id TEXT PRIMARY KEY, created INTEGER, machine TEXT, recipient TEXT,
+              target TEXT, original TEXT, proposed TEXT);
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sessions (
               id TEXT PRIMARY KEY, csrf TEXT NOT NULL, expires INTEGER NOT NULL,
@@ -585,31 +607,120 @@ def sync_pull(store, session, token, ticket):
             return {'status': status, 'detail': 'Your tracks already match. No changes made.'}
         if fingerprint(share['title'], keys, target, keys_of(old)) != plan['fingerprint']:
             raise AppError('Your playlist changed after preview. Preview again.', 409)
-        return write_copy(share, keys, target, old, status, token)
+        return write_copy(share, keys, target, old, status, token, store, session['user_id'])
 
 
-def write_copy(share, keys, target, old, status, token):
+def mismatch(expected, actual):
+    for position, (a, b) in enumerate(zip(expected, actual), 1):
+        if a != b:
+            return position
+    if len(expected) != len(actual):
+        return min(len(expected), len(actual)) + 1
+
+
+def reconcile(target, old, keys, token, trace):
+    # Match occurrences, never compare entry IDs between accounts.
+    remaining = Counter(keys)
+    keep, surplus = [], []
+    for item in old:
+        key = item.get('ratingKey')
+        if remaining[key]:
+            keep.append(item)
+            remaining[key] -= 1
+        else:
+            surplus.append(item.get('playlistItemID'))
+    missing = []
+    for key in keys:
+        if remaining[key]:
+            missing.append(key)
+            remaining[key] -= 1
+    if missing:
+        trace['stage'] = 'append'
+        add_tracks(target, missing, token, MACHINE)
+        trace['stage'] = 'check additions'
+        combined = read_target_items(target, token)
+        trace['append_mismatch'] = mismatch(keys_of(old) + missing, keys_of(combined))
+        if trace['append_mismatch'] or any(a.get('playlistItemID') != b.get('playlistItemID')
+                                           for a, b in zip(old, combined)):
+            raise AppError('Plex omitted or changed entries during addition. No removals attempted.')
+        keep.extend(combined[len(old):])
+    by_key = defaultdict(deque)
+    for item in keep:
+        by_key[item.get('ratingKey')].append(item.get('playlistItemID'))
+    desired = [by_key[key].popleft() for key in keys]
+    base = PLEX_URL + '/playlists/%s/items/' % target
+    trace['stage'] = 'move'
+    for entry, anchor in moves([i.get('playlistItemID') for i in keep], desired):
+        path = base + entry + '/move' + ('?after=' + anchor if anchor else '')
+        request(path, token, 'application/xml', method='PUT', write=True)
+        trace['moved'] += 1
+    trace['stage'] = 'remove'
+    for entry in surplus:
+        request(base + entry, token, method='DELETE', write=True)
+        trace['delete_ack'] += 1
+
+
+def write_copy(share, keys, target, old, status, token, store, uid):
+    op = secrets.token_hex(8)
+    trace = dict(operation=op, target=target, source_count=len(keys), before=len(old),
+                 after=None, submitted=0, removed=None, moved=0, delete_ack=0,
+                 stage='backup', responses=[], first_mismatch=None)
+    marker = sync_trace.set(trace)
+    original = [(i.get('playlistItemID'), i.get('ratingKey')) for i in old]
+
+    def observe():
+        items = read_target_items(target, token)
+        trace['after'] = len(items)
+        trace['removed'] = len({i for i, k in original} - {i.get('playlistItemID') for i in items})
+        trace['first_mismatch'] = mismatch(keys, keys_of(items))
+
     try:
         if target is None:
+            trace['stage'] = 'create'
             target = add_tracks(None, keys, token, MACHINE, share['title'])
+            trace['target'] = target
         else:
-            add_tracks(target, keys, token, MACHINE)
-            combined = read_target_items(target, token, len(old)+len(keys))
-            if (keys_of(combined) != keys_of(old) + keys or
-                    [i.get('playlistItemID') for i in combined[:len(old)]] != [i.get('playlistItemID') for i in old]):
-                raise AppError('Appended tracks could not be verified; original entries were not removed.')
-            for item in old:
-                request(PLEX_URL + '/playlists/%s/items/%s' % (target, item.get('playlistItemID')),
-                        token, method='DELETE', write=True)
+            with store.db:
+                store.db.execute('INSERT INTO sync_recovery VALUES (?,?,?,?,?,?,?)',
+                                 (op, int(time.time()), MACHINE, uid, target,
+                                  json.dumps(original), json.dumps(keys)))
+            reconcile(target, old, keys, token, trace)
+        trace['stage'] = 'verify entries'
+        observe()
+        if trace['first_mismatch']:
+            raise AppError('Destination count or order differs at track %d.' % trace['first_mismatch'])
+        trace['stage'] = 'verify ownership'
         listed = destination_matches(share, token)
         if (len(listed) != 1 or listed[0]['smart'] or listed[0]['ratingKey'] != target
-                or target == share['source'] or listed[0].get('tracks') not in (None, len(keys))
-                or playlist_keys(target, token, len(keys)) != keys):
-            raise AppError('Final track order could not be verified.')
+                or target == share['source']):
+            raise AppError('Destination identity or ownership check failed.')
+        if listed[0].get('tracks') not in (None, len(keys)):
+            raise AppError('Playlist summary count disagrees with the verified entries.')
+        with store.db:
+            store.db.execute('DELETE FROM sync_recovery WHERE id=?', (op,))
+        trace['stage'] = 'verified'
         return {'status': 'CREATED' if status == 'CREATE' else 'UPDATED',
                 'detail': 'Verified %s tracks in the destination account.' % len(keys)}
-    except Exception:
-        return {'status': 'CHECK REQUIRED', 'detail': 'Changes may be partial. Inspect the destination and preview again before retrying.'}
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, (PlexError, AppError)) else type(exc).__name__
+        trace['reason'] = reason
+        if target and trace['after'] is None:
+            try:
+                observe()
+            except Exception as read_error:
+                trace['read_error'] = type(read_error).__name__
+        return {'status': 'CHECK REQUIRED',
+                'detail': '%s: %s Changes may be partial. Inspect before retrying. Reference %s.'
+                          % (trace['stage'], reason, op)}
+    finally:
+        sync_trace.reset(marker)
+        responses = trace['responses']
+        # Keep individual log lines below typical Apache truncation limits.
+        if len(responses) > 40:
+            for offset in range(0, len(responses), 40):
+                sync_log.warning('sync-http %s %d %s', op, offset, json.dumps(responses[offset:offset+40]))
+            trace['responses'] = len(responses)
+        sync_log.warning('sync %s', json.dumps(trace))
 
 
 def recipient_token(session, owner_token, uid):
@@ -680,7 +791,7 @@ def direct_copy(store, session, user, owner_token, data):
                         ticket=make_ticket(store, session, share, keys, target, old, uid))
         if fingerprint(source['title'], keys, target, keys_of(old)) != plan['fingerprint']:
             raise AppError('Source or destination changed. Preview again.', 409)
-        result = write_copy(share, keys, target, old, status, token)
+        result = write_copy(share, keys, target, old, status, token, store, uid)
         result['status'] = {'CREATED':'Copied','UPDATED':'Synchronized',
                             'CHECK REQUIRED':'Verification Failed'}[result['status']]
         return result

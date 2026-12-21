@@ -16,3 +16,13 @@ Preferences.xml
 *.sqlite3-*
 state/
 backups/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.tmp
+*.wsgi.*
+*.original.wsgi
+previous.wsgi
+venv/
+logs/

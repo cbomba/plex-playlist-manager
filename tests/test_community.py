@@ -51,7 +51,12 @@ class CommunityTests(unittest.TestCase):
         self.assertEqual(token,'recipient');self.assertTrue(write)
         self.writes.append((method,url,token))
         parsed=app.urllib.parse.urlsplit(url)
-        if method=='DELETE':
+        if parsed.path.endswith('/move'):
+            ids = lambda: [i.get('playlistItemID') for i in self.items]
+            item = self.items.pop(ids().index(parsed.path.split('/')[-2]))
+            after = app.urllib.parse.parse_qs(parsed.query).get('after')
+            self.items.insert(ids().index(after[0])+1 if after else 0, item)
+        elif method=='DELETE':
             if self.fail_delete:raise app.PlexError('HTTP 503')
             self.items=[i for i in self.items if i.get('playlistItemID')!=parsed.path.rsplit('/',1)[-1]]
         else:

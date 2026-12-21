@@ -86,7 +86,7 @@ class Pages(unittest.TestCase):
         with patch.object(app,'request',side_effect=self.read),patch.object(app,'get_playlists',return_value=listing):
             old=app.read_target_items('100','recipient',len(keys))
             self.assertNotEqual(app.keys_of(old),keys)
-            result=app.write_copy(share,keys,'100',old,'UPDATE','recipient')
+            result=app.write_copy(share,keys,'100',old,'UPDATE','recipient',self.store,'2')
             self.assertEqual(result['status'],'UPDATED')
             self.assertEqual(app.keys_of(self.items),keys)
 
@@ -97,3 +97,74 @@ class Pages(unittest.TestCase):
             for last in [b'<MediaContainer/>',first]:
                 with patch.object(app,'request',side_effect=[first,last]),self.assertRaises(app.PlexError):
                     app.read_target_items('100','recipient',2)
+
+    def run_update(self, before, keys, transport=None):
+        self.items = self.tracks(before)
+        self.totals = True
+        def send(url, token, accept=None, method='GET', write=False):
+            self.assertEqual(token, 'recipient')
+            self.assertTrue(urlsplit(url).path.startswith('/playlists/100/items'))
+            self.writes.append((method, url))
+            return (transport or self.read)(url, token, accept, method, write)
+        listing = [dict(title='Music', ratingKey='100', tracks=len(keys), smart=False)]
+        with patch.object(app,'request',side_effect=send), patch.object(
+                app,'get_playlists',return_value=listing), self.assertLogs('playlist.sync') as log:
+            old = app.read_target_items('100','recipient',len(before))
+            result = app.write_copy(dict(title='Music',source='99'),keys,'100',old,
+                                    'UPDATE','recipient',self.store,'2')
+        self.assertNotIn('recipient', log.output[0])
+        return result['status'], app.json.loads(log.records[0].getMessage()[5:])
+
+    def test_shrink_224_to_213_without_readding(self):
+        before = [str(i%199) for i in range(224)]
+        keys = before[:213][::-1]
+        status, trace = self.run_update(before, keys)
+        self.assertEqual(status,'UPDATED')
+        self.assertEqual(app.keys_of(self.items),keys)
+        self.assertEqual((224,213,213,11,0),tuple(trace[k] for k in
+                         ('before','source_count','after','removed','submitted')))
+        self.assertFalse(any('uri=' in url for method,url in self.writes))
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM sync_recovery').fetchone()[0],0)
+
+    def test_add_213_in_order_across_batches(self):
+        keys = list(map(str,range(213)))
+        status, trace = self.run_update(['999']*151,keys)
+        self.assertEqual(status,'UPDATED')
+        self.assertEqual(app.keys_of(self.items),keys)
+        self.assertEqual([100,100,13],[len(parse_qs(urlsplit(url).query)['uri'][0].split('/')[-1].split(','))
+                                       for method,url in self.writes if 'uri=' in url])
+
+    def test_silent_skip_preserves_original(self):
+        def skip(url,token,accept,method,write):
+            if method=='PUT':
+                return b'<MediaContainer/>'
+            return self.read(url,token,accept,method,write)
+        status, trace = self.run_update(['7','8'],['7','7'],skip)
+        self.assertEqual(status,'CHECK REQUIRED')
+        self.assertEqual(trace['first_mismatch'],2)
+        self.assertEqual(trace['append_mismatch'],3)
+        self.assertEqual(app.keys_of(self.items),['7','8'])
+
+    def test_partial_delete_recovery(self):
+        def fail(url,token,accept,method,write):
+            if method=='DELETE' and len(self.items)==2:
+                app.trace_response(method,urlsplit(url).path,403)
+                raise app.PlexError('Plex returned HTTP 403.')
+            return self.read(url,token,accept,method,write)
+        status, trace = self.run_update(['1','2','3'],['1'],fail)
+        self.assertEqual(status,'CHECK REQUIRED')
+        self.assertEqual((1,2,403),(trace['removed'],trace['after'],trace['responses'][0][-1]))
+        row = self.store.db.execute('SELECT * FROM sync_recovery WHERE id=?',(trace['operation'],)).fetchone()
+        self.assertEqual([k for i,k in app.json.loads(row['original'])],['1','2','3'])
+        self.assertEqual(row['recipient'],'2')
+
+    def test_http_status_excludes_query_and_headers(self):
+        trace = {'responses':[]}
+        marker = app.sync_trace.set(trace)
+        self.addCleanup(app.sync_trace.reset,marker)
+        url = app.PLEX_URL+'/playlists/100/items?uri=private'
+        with patch.object(app.urllib.request,'build_opener') as opener:
+            opener.return_value.open.side_effect = app.urllib.error.HTTPError(url,414,'private',{},None)
+            with self.assertRaisesRegex(app.PlexError,'414'):
+                app.request(url,'secret',method='PUT',write=True)
+        self.assertEqual(trace['responses'],[('PUT','/playlists/100/items',414)])
