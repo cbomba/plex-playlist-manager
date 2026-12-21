@@ -168,3 +168,78 @@ class Pages(unittest.TestCase):
             with self.assertRaisesRegex(app.PlexError,'414'):
                 app.request(url,'secret',method='PUT',write=True)
         self.assertEqual(trace['responses'],[('PUT','/playlists/100/items',414)])
+
+    def test_99_moves_11_deletes_and_partial_retry(self):
+        # 99 disjoint inversions, with 11 unwanted entries interleaved.
+        keys = list(map(str,range(213)))
+        before = keys[:]
+        for i in range(0,198,2):
+            before[i:i+2] = before[i:i+2][::-1]
+        for i in range(11):
+            before.insert(i*19,str(900+i))
+        def skip_move(url,token,accept,method,write):
+            if urlsplit(url).path.endswith('/move'):
+                entry = urlsplit(url).path.split('/')[-2]
+                if self.items[self.ids().index(entry)].get('ratingKey') == '130':
+                    return b'<MediaContainer/>'
+            return self.read(url,token,accept,method,write)
+        status, trace = self.run_update(before,keys,skip_move)
+        self.assertEqual(status,'CHECK REQUIRED')
+        self.assertEqual((trace['moved']-trace['repair_moves'],trace['removed'],trace['first_mismatch']),(99,11,131))
+        self.assertEqual(trace['repair_moves'],1)
+        partial = app.keys_of(self.items)
+        self.assertEqual(len(partial),213)
+        self.writes.clear()
+        status, trace = self.run_update(partial,keys)
+        self.assertEqual((status,trace['submitted'],trace['removed'],trace['moved']),('UPDATED',0,0,1))
+        self.assertEqual(app.keys_of(self.items),keys)
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM sync_recovery').fetchone()[0],1)
+
+    def test_correct_single_acknowledged_noop_after_mixed_update(self):
+        before = [str(i%101) for i in range(231)]
+        keys = before[15:][::-1]+['777','888','777']
+        skipped = []
+        def once(url,token,accept,method,write):
+            if urlsplit(url).path.endswith('/move') and not skipped:
+                skipped.append(url)
+                return b'<MediaContainer/>'
+            return self.read(url,token,accept,method,write)
+        status, trace = self.run_update(before,keys,once)
+        self.assertEqual(status,'UPDATED')
+        self.assertEqual((trace['submitted'],trace['removed']),(3,15))
+        self.assertGreater(trace['repair_moves'],0)
+        self.assertEqual(app.keys_of(self.items),keys)
+
+    def test_changed_identity_blocks_repair(self):
+        def replace(url,token,accept,method,write):
+            if method=='PUT':
+                self.items[0].set('playlistItemID','999999')
+                return b''
+            return self.read(url,token,accept,method,write)
+        status, trace = self.run_update(['1','2'],['2','1'],replace)
+        self.assertEqual(status,'CHECK REQUIRED')
+        self.assertEqual(sum(m=='PUT' for m,u in self.writes),1)
+        self.assertEqual(trace['repair_moves'],0)
+
+    def test_mixed_plans_with_interleaved_surplus(self):
+        rng = random.Random(741)
+        for n in [12, 201, 224, 401]:
+            for _ in range(5):
+                before = [str(rng.randrange(n//2)) for i in range(n)]
+                keys = rng.sample(before, n-5)+['9001','9001']
+                rng.shuffle(keys)
+                status, trace = self.run_update(before,keys)
+                self.assertEqual((status,trace['repair_moves']),('UPDATED',0))
+                self.assertEqual(app.keys_of(self.items),keys)
+
+    def test_transient_stale_read_does_not_trigger_move(self):
+        def stale(url,token,accept,method,write):
+            if method=='GET' and len(self.writes)==3:
+                self.items.reverse()
+                try:
+                    return self.read(url,token,accept,method,write)
+                finally:
+                    self.items.reverse()
+            return self.read(url,token,accept,method,write)
+        status, trace = self.run_update(['1','2'],['2','1'],stale)
+        self.assertEqual((status,trace['initial_mismatch'],trace['repair_moves']),('UPDATED',1,0))

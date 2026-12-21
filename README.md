@@ -2,6 +2,12 @@
 
 Sign in with Plex, see your own audio playlists, share selected playlists with specific members of the same Plex server, and pull shared playlists into your own account. Python 3.9-compatible WSGI application using only the standard library, designed for Synology Web Station.
 
+## 0.3.4 — Verify and repair destination order
+
+If a confirmed sync moves entries but the resulting order differs, the app reads the full destination again. A matching second read needs no more writes. If both reads show the same incorrect order and every expected destination entry ID still maps to its expected track, the app plans one move-only pass from the observed order. It verifies the entire result again. It never repeats additions or deletions during repair. Logs show initial_mismatch and repair_moves (included in moved). A persistent mismatch retains the recovery record.
+
+After a partial sync, upgrade using the file replacement steps below and generate a fresh preview. Confirm only after reviewing the current destination. If track occurrences already match, only order changes are needed. Previous failed operations keep their own recovery records. Avoid simultaneous edits from other Plex clients.
+
 ## 0.3.3 release notes and upgrade
 
 Direct copies and recipient pulls now reuse matching destination entries. The old update required a second copy of every source entry to coexist with the originals. If Plex accepted a request but skipped existing tracks, verification stopped before deletion. The new update only adds missing occurrences in batches of up to 100, verifies additions, moves destination entries using their own playlistItemIDs and removes surplus IDs. A fresh read compares every ordered ratingKey and checks the destination listing. If Plex omits a required duplicate, the operation stops. A large reorder may exceed a proxy timeout. Check completion before taking any other action.
@@ -12,7 +18,7 @@ For an existing 0.3.2 installation, stop the Web Station app, back up plex.wsgi 
 
 Look for the operation reference in the WSGI error log. The sync record includes stage, destination ID, request methods and sanitized paths, HTTP statuses received during the write and verification phase, source and destination counts, submitted additions, acknowledged deletes, observed removals, moves and first differing position (one-based). Missing counts mean the destination could not be read. No URL queries, headers or response bodies are logged. Keep logs private and rotate them.
 
-Before updating an existing playlist, the app commits a private recovery record and removes it only after verified success. After an interruption, stop further changes. Back up community.sqlite3 securely. On a private read-only copy, run `SELECT id,created,machine,recipient,target,original,proposed FROM sync_recovery ORDER BY created DESC;`. Match the reference, server, account and playlist. Original is an ordered JSON array of [playlistItemID, ratingKey] pairs. Proposed contains the desired ratingKeys. Compare the recipient's current entries with the original, restore missing occurrences by ratingKey, reorder retained and restored entries and verify the full original sequence before removing extras. Deleted entry IDs cannot be restored. Recovery requires access to the media and manual intervention. There is no automatic retry or restore. Retain unresolved records securely and purge resolved records according to your privacy policy.
+Before updating an existing playlist, the app commits a private recovery record and removes it only after verified success. After an interruption, stop further changes. Back up community.sqlite3 securely. On a private read-only copy, run `SELECT id,created,machine,recipient,target,original,proposed FROM sync_recovery ORDER BY created DESC;`. Match the reference, server, account and playlist. Original is an ordered JSON array of [playlistItemID, ratingKey] pairs. Proposed contains the desired ratingKeys. Compare the recipient's current entries with the original, restore missing occurrences by ratingKey, reorder retained and restored entries and verify the full original sequence before removing extras. Deleted entry IDs cannot be restored. Recovery requires access to the media and manual intervention. Recovery records are never automatically restored. Retain unresolved records securely and purge resolved records according to your privacy policy.
 
 ## Complete playlist reads in 0.3.2
 
@@ -131,7 +137,7 @@ Only regular audio playlists from the same server are supported. Recipients must
 
 Smart and empty playlists cannot be published. Changes in the source Plex playlist are not live until its owner refreshes the snapshot. This is manual pull syncing, not a subscription or scheduled mirror.
 
-Updates preserve the destination playlist object and reuse matching occurrences. The final ordered list, including duplicates, is verified. Plex does not offer a transaction: a write failure can leave partial changes and reports **CHECK REQUIRED**. Inspect your destination playlist and run a fresh preview before retrying. No automatic write retries or rollback occur. A host file lock serializes app writes and publication changes; it cannot lock out edits made in another Plex client.
+Updates preserve the destination playlist object and reuse matching occurrences. The final ordered list, including duplicates, is verified. Plex does not offer a transaction: a write failure can leave partial changes and reports **CHECK REQUIRED**. Inspect your destination playlist and run a fresh preview before retrying. Failed HTTP writes are never retried automatically. There is no automatic rollback. A host file lock serializes app writes and publication changes; it cannot lock out edits made in another Plex client.
 
 ## Tests and release status
 
@@ -139,7 +145,7 @@ Updates preserve the destination playlist object and reuse matching occurrences.
 python3 -m unittest discover -s tests -v
 ```
 
-68 automated tests cover signed-out access, session expiry/rotation, PIN state, CSRF, exact origin, server/library membership, account isolation, ownership, publication, signed previews, replay/staleness, create/update, duplicate ordering, pagination and partial failures. Tests simulate Plex and do not require credentials or modify real playlists. Python 3.9 syntax and browser JavaScript syntax have been checked locally. Live Plex sign-in and two-account sync validation remain required after installation; do not interpret simulated tests as proof of all Plex version behavior.
+73 automated tests cover signed-out access, session expiry/rotation, PIN state, CSRF, exact origin, server/library membership, account isolation, ownership, publication, signed previews, replay/staleness, create/update, duplicate ordering, pagination and partial failures. Tests simulate Plex and do not require credentials or modify real playlists. Python 3.9 syntax and browser JavaScript syntax have been checked locally. Live Plex sign-in and two-account sync validation remain required after installation; do not interpret simulated tests as proof of all Plex version behavior.
 
 The CI workflow runs tests on Linux with multiple Python versions. Report reproducible bugs using synthetic playlist/user names and sanitized details. Do not upload credentials, database files, private configuration, or screenshots containing account details.
 

@@ -46,7 +46,7 @@ PUBLIC_URL = SETTINGS.get("public_url", "")
 STATE_DIR = SETTINGS.get("state_dir", "/var/lib/plex-playlist-manager")
 ENABLE_SYNC = SETTINGS.get("enable_sync", False) is True
 PRODUCT = "Plex Playlist Manager"
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 CLIENT_ID = ""
 SESSION_SECONDS = 8 * 3600
 COOKIE = "plex_pm_session"
@@ -650,20 +650,27 @@ def reconcile(target, old, keys, token, trace):
     desired = [by_key[key].popleft() for key in keys]
     base = PLEX_URL + '/playlists/%s/items/' % target
     trace['stage'] = 'move'
-    for entry, anchor in moves([i.get('playlistItemID') for i in keep], desired):
-        path = base + entry + '/move' + ('?after=' + anchor if anchor else '')
-        request(path, token, 'application/xml', method='PUT', write=True)
-        trace['moved'] += 1
+    move_entries(base, token, [i.get('playlistItemID') for i in keep], desired, trace)
     trace['stage'] = 'remove'
     for entry in surplus:
         request(base + entry, token, method='DELETE', write=True)
         trace['delete_ack'] += 1
+    return desired
+
+
+def move_entries(base, token, current, desired, trace, repair=False):
+    for entry, anchor in moves(current, desired):
+        path = base + entry + '/move' + ('?after=' + anchor if anchor else '')
+        request(path, token, 'application/xml', method='PUT', write=True)
+        trace['moved'] += 1
+        if repair:
+            trace['repair_moves'] += 1
 
 
 def write_copy(share, keys, target, old, status, token, store, uid):
     op = secrets.token_hex(8)
     trace = dict(operation=op, target=target, source_count=len(keys), before=len(old),
-                 after=None, submitted=0, removed=None, moved=0, delete_ack=0,
+                 after=None, submitted=0, removed=None, moved=0, repair_moves=0, delete_ack=0,
                  stage='backup', responses=[], first_mismatch=None)
     marker = sync_trace.set(trace)
     original = [(i.get('playlistItemID'), i.get('ratingKey')) for i in old]
@@ -673,8 +680,10 @@ def write_copy(share, keys, target, old, status, token, store, uid):
         trace['after'] = len(items)
         trace['removed'] = len({i for i, k in original} - {i.get('playlistItemID') for i in items})
         trace['first_mismatch'] = mismatch(keys, keys_of(items))
+        return [(i.get('playlistItemID'), i.get('ratingKey')) for i in items]
 
     try:
+        desired = None
         if target is None:
             trace['stage'] = 'create'
             target = add_tracks(None, keys, token, MACHINE, share['title'])
@@ -684,9 +693,22 @@ def write_copy(share, keys, target, old, status, token, store, uid):
                 store.db.execute('INSERT INTO sync_recovery VALUES (?,?,?,?,?,?,?)',
                                  (op, int(time.time()), MACHINE, uid, target,
                                   json.dumps(original), json.dumps(keys)))
-            reconcile(target, old, keys, token, trace)
+            desired = reconcile(target, old, keys, token, trace)
         trace['stage'] = 'verify entries'
-        observe()
+        actual = observe()
+        # Only repair a stable permutation of the exact retained entries.
+        if (desired and trace['first_mismatch'] and trace['moved']
+                and dict(actual) == dict(zip(desired, keys))):
+            trace['initial_mismatch'] = trace['first_mismatch']
+            if observe() == actual:
+                trace['stage'] = 'repair order'
+                trace['after'] = trace['removed'] = trace['first_mismatch'] = None
+                move_entries(PLEX_URL + '/playlists/%s/items/' % target, token,
+                             [entry for entry, key in actual], desired, trace, repair=True)
+                trace['stage'] = 'verify repaired entries'
+                observe()
+            elif trace['first_mismatch']:
+                raise AppError('Destination changed during verification. Preview again.')
         if trace['first_mismatch']:
             raise AppError('Destination count or order differs at track %d.' % trace['first_mismatch'])
         trace['stage'] = 'verify ownership'
