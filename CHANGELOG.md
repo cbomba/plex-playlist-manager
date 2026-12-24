@@ -5,6 +5,11 @@
 - Published documentation, standalone installation/usage README, contributor guardrails, licensing notices, and enhanced repository hygiene.
 - Deferred preservation of independently added recipient tracks to a future explicitly requested feature.
 
+## 0.4.2
+
+- Preview and explicitly resume interrupted shuffles and undo jobs from the current order. Preserve the original undo point and check entry identity and stale previews.
+- Record sanitized per-batch stages, counts, status, elapsed time and first mismatch. Distinguish pending continuation from completion and expired requests.
+
 ## 0.4.1
 
 - Show both ends of shuffle previews and repeat full order verification one second after the final move batch.
