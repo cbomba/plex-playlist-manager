@@ -45,7 +45,7 @@ PUBLIC_URL = SETTINGS.get("public_url", "")
 STATE_DIR = SETTINGS.get("state_dir", "/var/lib/plex-playlist-manager")
 ENABLE_SYNC = SETTINGS.get("enable_sync", False) is True
 PRODUCT = "Plex Playlist Manager"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 CLIENT_ID = ""
 SESSION_SECONDS = 8 * 3600
 COOKIE = "plex_pm_session"
@@ -889,7 +889,13 @@ def reorder(store, session, token, data):
         if len(items) < 2:
             raise AppError('At least two tracks are needed to shuffle.')
         undo = data.get('method') == 'undo'
-        if undo:
+        check = data.get('method') == 'check'
+        if check:
+            backup = state.get('backup', {})
+            target = backup.get('target')
+            if not target or backup.get('pairs') != pairs:
+                raise AppError('No saved shuffle target for these entries. Generate a new shuffle preview.')
+        elif undo:
             backup = state.get('backup')
             if not backup or backup['pairs'] != pairs:
                 raise AppError('Undo unavailable. Entries were added, removed or replaced, or there is no backup.')
@@ -909,11 +915,15 @@ def reorder(store, session, token, data):
         info = {i.get('playlistItemID'): track_info(i) for i in items}
         ticket = secrets.token_urlsafe(32)
         state['preview'] = dict(ticket=digest(ticket), session=session['id'], expires=now+900,
-                                original=current, pairs=pairs, target=target, undo=undo)
+                                original=current, pairs=pairs, target=target, undo=undo, check=check)
         save()
         return dict(ticket=ticket, current=[info[k] for k in current[:25]],
                     proposed=[info[k] for k in target[:25]], count=len(items), retrieved=len(items), included=len(target),
-                    moves=len(moves(current, target)), undo=undo)
+                    moves=len(moves(current, target)), undo=undo,
+                    first_difference=mismatch(current, target),
+                    tail_start=max(26, len(items)-24),
+                    current_tail=[info[k] for k in current[max(25, len(items)-25):]],
+                    proposed_tail=[info[k] for k in target[max(25, len(items)-25):]])
     if not ENABLE_SYNC:
         raise AppError('Playlist writes are disabled.', 403)
     ticket = digest(str(data.get('ticket', '')))
@@ -929,12 +939,12 @@ def reorder(store, session, token, data):
         if sorted(plan['target']) != sorted(current):
             raise AppError('Saved order does not match these entries.', 409)
         if current == plan['target']:
-            if plan['undo']:
+            if plan['undo'] or plan.get('check'):
                 state.pop('job', None)
                 save()
             return dict(done=True, verified=len(current), message='Already in the proposed order. No changes made.')
-        if not plan['undo']:
-            state['backup'] = dict(order=current[:], pairs=pairs)
+        if not plan['undo'] and not plan.get('check'):
+            state['backup'] = dict(order=current[:], pairs=pairs, target=plan['target'])
         job = state['job'] = dict(ticket=ticket, session=session['id'], expected=current[:],
                                   target=plan['target'], undo=plan['undo'], until=now+120)
         save()
@@ -959,6 +969,14 @@ def reorder(store, session, token, data):
         observed = {i.get('playlistItemID'): i.get('ratingKey') for i in actual}
         if observed != pairs or list(observed) != current:
             raise AppError('Plex returned an unexpected order or changed entries.')
+        if current == job['target'] and not job['undo']:
+            # Verify a separate full read after the batch result, without retrying writes.
+            time.sleep(1)
+            final = read_target_items(key, token, len(current))
+            position = mismatch([(entry, pairs[entry]) for entry in current],
+                                [(i.get('playlistItemID'), i.get('ratingKey')) for i in final])
+            if position:
+                raise AppError('Stored order changed at track %d on the second read.' % position)
         if current == job['target']:
             del state['job']
             if job['undo']:
@@ -973,7 +991,7 @@ def reorder(store, session, token, data):
         job['until'] = 0
         save()
         reason = str(exc) if isinstance(exc, (AppError, PlexError)) else 'Move or verification failed.'
-        raise AppError(reason + ' Order may be partial. Original saved. Use Undo Last Shuffle.', 409) from None
+        raise AppError(reason + ' Order may be partial. Original saved. Use Check last shuffle or Undo Last Shuffle.', 409) from None
 
 
 def catalogue(store, session, token):
@@ -1080,11 +1098,11 @@ function shufflePanel(p, row) {
     const panel=document.createElement('div');
     row.appendChild(panel);
     let plan;
-    async function open(undo) {
+    async function open(undo,check=false) {
         panel.innerHTML='<select aria-label="Shuffle method"><option value="balanced">Balanced Shuffle</option><option value="random">Random Shuffle</option></select><p role="status"></p><div class="orders"></div>';
         const [method,status,orders]=panel.children;
-        method.hidden=undo;
-        const apply=button(undo?'Restore original order':'Apply shuffle',async()=>{
+        method.hidden=undo || check;
+        const apply=button(undo?'Restore original order':check?'Reapply saved shuffle':'Apply shuffle',async()=>{
             if(!plan || !confirm('Permanently '+(undo?'restore':'reorder')+' all '+plan.count+' entries in “'+p.title+'”?')) {
                 message.textContent='No changes made.'; return;
             }
@@ -1118,11 +1136,17 @@ function shufflePanel(p, row) {
             apply.hidden=true; plan=null; orders.replaceChildren();
             status.textContent='Reading playlist…';
             try {
-                plan=await api('shuffle_preview',{playlist:p.ratingKey,method:undo?'undo':method.value});
+                plan=await api('shuffle_preview',{playlist:p.ratingKey,method:undo?'undo':check?'check':method.value});
             } catch(e) { status.textContent=e.message; throw e; }
             status.textContent=summary(plan)+' · '+plan.moves+' moves · Showing first '+plan.current.length+'. '+(plan.moves?'':'Order already matches.');
-            for(const [label,tracks] of [['Current',plan.current],['Proposed',plan.proposed]]) {
+            if(check) status.textContent+=plan.first_difference?
+                ' First difference at track '+plan.first_difference+'. Reapplying will overwrite later manual edits.':
+                ' All entries match the saved shuffle.';
+            const columns=[['Current',plan.current],['Proposed',plan.proposed]];
+            if(plan.proposed_tail.length) columns.push(['Current ending',plan.current_tail],['Proposed ending',plan.proposed_tail]);
+            for(const [label,tracks] of columns) {
                 const list=document.createElement('ol'), heading=document.createElement('strong');
+                if(tracks===plan.proposed_tail || tracks===plan.current_tail) list.start=plan.tail_start;
                 heading.textContent=label;
                 const col=document.createElement('div'); col.append(heading,list); orders.append(col);
                 tracks.forEach(([title,artist,album])=>{
@@ -1131,16 +1155,17 @@ function shufflePanel(p, row) {
                     li.append(title,meta); list.append(li);
                 });
             }
-            apply.hidden=!plan.moves && !undo;
+            apply.hidden=!plan.moves && !undo && !check;
+            if(check && !plan.moves) apply.textContent="Confirm matching order";
             message.textContent='Preview only. No changes made.';
         }
         method.onchange=()=>{plan=null;apply.hidden=true;orders.replaceChildren();status.textContent='Generate a new preview.';};
-        if(!undo) panel.append(button('Generate / regenerate preview',generate));
+        if(!undo && !check) panel.append(button('Generate / regenerate preview',generate));
         panel.append(apply,button('Close',async()=>{panel.replaceChildren();message.textContent='';}));
         apply.hidden=true;
-        if(undo) await generate(); else message.textContent='Choose a shuffle method and generate a preview.';
+        if(undo || check) await generate(); else message.textContent='Choose a shuffle method and generate a preview.';
     }
-    panel.before(button('Shuffle Playlist',()=>open(false)),button('Undo Last Shuffle',()=>open(true)));
+    panel.before(button('Shuffle Playlist',()=>open(false)),button('Check last shuffle',()=>open(false,true)),button('Undo Last Shuffle',()=>open(true)));
 }
 async function load() {
     const data = await api('catalogue');

@@ -51,13 +51,15 @@ A direct copy requires the server owner to be signed in and `enable_sync` to be 
 
 Recipients can pull only snapshots explicitly shared with them. Removing an invitation stops new portal pulls, but does not remove a playlist already copied to someone's Plex account.
 
-### Shuffle an existing playlist
+### Shuffle an existing playlist (0.4.1)
 
 1. In **My playlists**, choose **Shuffle Playlist** on a regular audio playlist.
 2. Choose **Balanced Shuffle** for artist/album variety, or **Random Shuffle** for a fully randomized order.
-3. Preview the proposed sequence (the first 25 songs are shown; the full playlist is processed).
+3. Review the first and last 25 entries. The full playlist is processed.
 4. Confirm the change, keep the page open, and allow the reorder operation to finish and verify.
 5. Use **Undo Last Shuffle** to preview and restore the previous order when the saved original entries are still eligible.
+
+For shuffles applied in 0.4.1 or later, the app checks all entries again after one second before reporting success. **Check last shuffle** compares the saved target with the current Plex order without writing. If it differs, review the first mismatch and both ends of the playlist. **Reapply saved shuffle** requires confirmation and overwrites later manual order changes. The original undo order is retained. A change in membership or entry IDs blocks repair. Older completed shuffles have no saved target. Generate a new preview in that case.
 
 This changes the **stored playlist order** used by normal playback; it is not a playback shuffle toggle. If you have destination copies, run a fresh sync to propagate the changed order.
 
@@ -148,7 +150,7 @@ If a write reports **Verification Failed** or **CHECK REQUIRED**, do **not** imm
 
 For recent syncs, the app emits a reference ID with sanitized diagnostics in the Python WSGI/uWSGI error log. On Synology, one possible log is `/volume1/@appdata/Python3.9/log/python3.9-uwsgi.log`; confirm the active logging path on your system. Log entries may include operation stage, request methods, sanitized API paths, HTTP statuses, track counts, moves, removals, and the first mismatching track position. Do not share full raw Plex server logs, tokens or query strings.
 
-Version 0.4.0 does **not** create sync recovery records or preserve the deleted destination playlist. Existing recovery records from earlier releases remain in the private database and are not removed automatically. The [changelog](CHANGELOG.md) contains historical details. Back up the private state before app upgrades.
+Version 0.4.1 does **not** create sync recovery records or preserve the deleted destination playlist. Existing recovery records from earlier releases remain in the private database and are not removed automatically. The [changelog](CHANGELOG.md) contains historical details. Back up the private state before app upgrades.
 
 If a large reorder exceeds a reverse proxy or WSGI timeout, inspect the actual playlist in Plex before repeating or undoing the operation. Never assume a timeout means the server made no changes.
 
