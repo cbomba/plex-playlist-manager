@@ -6,10 +6,15 @@ import contextvars
 import logging
 
 sync_trace = contextvars.ContextVar('sync_trace', default=None)
+shuffle_log = logging.getLogger('playlist.shuffle')
+shuffle_trace = contextvars.ContextVar('shuffle_trace', default=None)
 sync_log = logging.getLogger('playlist.sync')
 
 
 def trace_response(method, path, status):
+    batch = shuffle_trace.get()
+    if batch is not None:
+        batch['http'] = status
     trace = sync_trace.get()
     if trace is not None:
         if not re.fullmatch(r'/playlists(?:/[0-9]+(?:/items)?)?', path):
@@ -45,7 +50,7 @@ PUBLIC_URL = SETTINGS.get("public_url", "")
 STATE_DIR = SETTINGS.get("state_dir", "/var/lib/plex-playlist-manager")
 ENABLE_SYNC = SETTINGS.get("enable_sync", False) is True
 PRODUCT = "Plex Playlist Manager"
-VERSION = "0.4.0"
+VERSION = "0.4.2"
 CLIENT_ID = ""
 SESSION_SECONDS = 8 * 3600
 COOKIE = "plex_pm_session"
@@ -857,16 +862,28 @@ def moves(before, after):
 
 
 def shuffle_action(store, session, token, data):
-    with store.locked():
-        try:
-            return reorder(store, session, token, data)
-        except Exception as exc:
-            if data['action'] == 'shuffle_continue' and not isinstance(exc, AppError):
-                raise AppError('Reorder interrupted. Original saved. Wait two minutes and preview Undo Last Shuffle.', 409) from None
-            raise
+    if data['action'] == 'shuffle_preview':
+        with store.locked():
+            return reorder(store, session, token, data, {})
+    started = time.monotonic()
+    batch = dict(action=data['action'], stage='lock', acknowledged=0)
+    marker = shuffle_trace.set(batch)
+    try:
+        with store.locked():
+            result = reorder(store, session, token, data, batch)
+            batch.update(stage='complete' if result['done'] else 'awaiting_continue',
+                         remaining=result.get('remaining', 0), verified=result.get('verified', 0))
+            return result
+    except Exception as exc:
+        batch['failure'] = type(exc).__name__
+        raise
+    finally:
+        shuffle_trace.reset(marker)
+        batch['elapsed_ms'] = int((time.monotonic()-started)*1000)
+        shuffle_log.warning('shuffle %s', json.dumps(batch))
 
 
-def reorder(store, session, token, data):
+def reorder(store, session, token, data, batch):
     key, action = data.get('playlist'), data['action']
     db = store.db
     scope = json.dumps([MACHINE, session['user_id'], key])
@@ -875,6 +892,12 @@ def reorder(store, session, token, data):
     def save():
         with db:
             db.execute('INSERT OR REPLACE INTO shuffle_state VALUES (?,?)', (scope, json.dumps(state)))
+    job = state.get('job')
+    if action != 'shuffle_preview':
+        prior = job or {}
+        batch.update(operation=prior.get('operation') or secrets.token_hex(8),
+                     batch=prior.get('batch', 0)+1, stage='read')
+        shuffle_log.warning('shuffle %s', json.dumps(batch))
     playlist = owned_playlist(key, token)
     items = read_target_items(key, token, playlist['tracks'])
     if playlist['tracks'] not in (None, len(items)):
@@ -882,21 +905,42 @@ def reorder(store, session, token, data):
     pairs = {i.get('playlistItemID'): i.get('ratingKey') for i in items}
     current = list(pairs)
     now = time.time()
-    job = state.get('job')
+    batch.update(stage='validate', tracks=len(items))
     if action == 'shuffle_preview':
         if job and job['until'] > now:
             raise AppError('Reordering is already in progress.', 409)
         if len(items) < 2:
             raise AppError('At least two tracks are needed to shuffle.')
         undo = data.get('method') == 'undo'
-        if undo:
+        check = data.get('method') == 'check'
+        resume = data.get('method') == 'resume'
+        checkpoint = None
+        interruption = None
+        if resume:
+            if not job:
+                raise AppError('No interrupted shuffle to resume.', 409)
+            target = job['target']
+            undo = job['undo']
+            if state.get('backup', {}).get('pairs') != pairs or sorted(target) != sorted(current):
+                raise AppError('Cannot resume. Playlist entries changed.', 409)
+            checkpoint = current == job['expected']
+            interruption = ('The app caught a move or verification error.' if job['until'] == 0
+                            else 'The reservation expired without a recorded batch result or continuation.')
+            if job['expected'] != state['backup']['order'] and not undo:
+                interruption += ' An intermediate order was saved.'
+        elif check:
+            backup = state.get('backup', {})
+            target = backup.get('target')
+            if not target or backup.get('pairs') != pairs:
+                raise AppError('No saved shuffle target for these entries. Generate a new shuffle preview.')
+        elif undo:
             backup = state.get('backup')
             if not backup or backup['pairs'] != pairs:
                 raise AppError('Undo unavailable. Entries were added, removed or replaced, or there is no backup.')
             target = backup['order']
         else:
             if job and state['backup']['pairs'] == pairs:
-                raise AppError('Previous operation interrupted. Use Undo Last Shuffle first.')
+                raise AppError('Previous operation interrupted. Choose Resume Interrupted Shuffle or Undo Last Shuffle.')
             rng = secrets.SystemRandom()
             if data.get('method') == 'balanced':
                 proposed = balanced(items, rng)
@@ -909,11 +953,15 @@ def reorder(store, session, token, data):
         info = {i.get('playlistItemID'): track_info(i) for i in items}
         ticket = secrets.token_urlsafe(32)
         state['preview'] = dict(ticket=digest(ticket), session=session['id'], expires=now+900,
-                                original=current, pairs=pairs, target=target, undo=undo)
+                                original=current, pairs=pairs, target=target, undo=undo, check=check, resume=resume)
         save()
         return dict(ticket=ticket, current=[info[k] for k in current[:25]],
                     proposed=[info[k] for k in target[:25]], count=len(items), retrieved=len(items), included=len(target),
-                    moves=len(moves(current, target)), undo=undo)
+                    moves=len(moves(current, target)), undo=undo, checkpoint=checkpoint, interruption=interruption,
+                    first_difference=mismatch(current, target),
+                    tail_start=max(26, len(items)-24),
+                    current_tail=[info[k] for k in current[max(25, len(items)-25):]],
+                    proposed_tail=[info[k] for k in target[max(25, len(items)-25):]])
     if not ENABLE_SYNC:
         raise AppError('Playlist writes are disabled.', 403)
     ticket = digest(str(data.get('ticket', '')))
@@ -928,37 +976,59 @@ def reorder(store, session, token, data):
             raise AppError('Playlist changed since preview. Generate a new preview.', 409)
         if sorted(plan['target']) != sorted(current):
             raise AppError('Saved order does not match these entries.', 409)
+        if plan.get('resume') and (not job or job['target'] != plan['target']):
+            raise AppError('Interrupted job changed. Preview again.', 409)
         if current == plan['target']:
-            if plan['undo']:
+            if plan['undo'] or plan.get('check') or plan.get('resume'):
                 state.pop('job', None)
                 save()
             return dict(done=True, verified=len(current), message='Already in the proposed order. No changes made.')
-        if not plan['undo']:
-            state['backup'] = dict(order=current[:], pairs=pairs)
-        job = state['job'] = dict(ticket=ticket, session=session['id'], expected=current[:],
+        if not plan['undo'] and not plan.get('check') and not plan.get('resume'):
+            state['backup'] = dict(order=current[:], pairs=pairs, target=plan['target'])
+        batch['resume'] = plan.get('resume', False)
+        job = state['job'] = dict(operation=batch['operation'], batch=batch['batch'], ticket=ticket, session=session['id'], expected=current[:],
                                   target=plan['target'], undo=plan['undo'], until=now+120)
         save()
     elif (not job or job['ticket'] != ticket or job['session'] != session['id']
           or job['until'] < now):
-        raise AppError('Operation expired. Check the order with Undo Last Shuffle.', 409)
+        batch['stage'] = 'expired' if job and job['until'] <= now else 'invalid_continuation'
+        raise AppError('Operation expired or session changed. Use Resume Interrupted Shuffle.', 409)
     try:
+        job['operation'], job['batch'] = batch['operation'], batch['batch']
+        batch.update(stage='checkpoint', first_difference=mismatch(job['expected'], current))
         if current != job['expected'] or pairs != state['backup']['pairs']:
             raise AppError('Playlist changed during reordering.')
         pending = moves(current, job['target'])
+        batch.update(stage='move', pending=len(pending), planned=min(100,len(pending)))
+        shuffle_log.warning('shuffle %s', json.dumps(batch))
         deadline = time.monotonic() + 6
         for entry, anchor in pending[:100]:
             path = '/playlists/%s/items/%s/move' % (key, entry)
             if anchor:
                 path += '?after=' + anchor
+            batch['http'] = None
             request(PLEX_URL + path, token, 'application/xml', method='PUT', write=True)
+            batch['acknowledged'] += 1
             current.remove(entry)
             current.insert(current.index(anchor)+1 if anchor else 0, entry)
             if time.monotonic() >= deadline:
                 break
+        batch.update(stage='verify_batch', http=None)
         actual = read_target_items(key, token, len(current))
         observed = {i.get('playlistItemID'): i.get('ratingKey') for i in actual}
+        batch.update(first_difference=mismatch(current, list(observed)), entries_match=observed == pairs)
         if observed != pairs or list(observed) != current:
             raise AppError('Plex returned an unexpected order or changed entries.')
+        if current == job['target'] and not job['undo']:
+            # Verify a separate full read after the batch result, without retrying writes.
+            batch.update(stage='verify_final', http=None)
+            time.sleep(1)
+            final = read_target_items(key, token, len(current))
+            position = mismatch([(entry, pairs[entry]) for entry in current],
+                                [(i.get('playlistItemID'), i.get('ratingKey')) for i in final])
+            batch['first_difference'] = position
+            if position:
+                raise AppError('Stored order changed at track %d on the second read.' % position)
         if current == job['target']:
             del state['job']
             if job['undo']:
@@ -966,6 +1036,7 @@ def reorder(store, session, token, data):
             save()
             return dict(done=True, verified=len(current), message='Original order restored and verified.' if job['undo']
                         else 'Shuffle saved and verified. All %d entries preserved.' % len(current))
+        batch['checkpoint_verified'] = len(current)
         job.update(expected=current, until=time.time()+120)
         save()
         return dict(done=False, remaining=len(moves(current, job['target'])))
@@ -973,13 +1044,16 @@ def reorder(store, session, token, data):
         job['until'] = 0
         save()
         reason = str(exc) if isinstance(exc, (AppError, PlexError)) else 'Move or verification failed.'
-        raise AppError(reason + ' Order may be partial. Original saved. Use Undo Last Shuffle.', 409) from None
+        raise AppError(reason + ' Order may be partial. Original saved. Use Resume Interrupted Shuffle or Undo Last Shuffle.', 409) from None
 
 
 def catalogue(store, session, token):
     mine = get_playlists(token)
     own_shares = {r['source']: r['id'] for r in store.db.execute('SELECT source,id FROM shares WHERE owner=?', (session['user_id'],))}
     for playlist in mine:
+        scope = json.dumps([MACHINE, session['user_id'], playlist['ratingKey']])
+        saved = store.db.execute('SELECT body FROM shuffle_state WHERE scope=?', (scope,)).fetchone()
+        playlist['unfinished'] = bool(saved and json.loads(saved[0]).get('job'))
         playlist['share_id'] = own_shares.get(playlist['ratingKey'])
         playlist['recipients'] = recipients_for(store, playlist['share_id']) if playlist['share_id'] else []
     shared = [dict(r) for r in store.db.execute('SELECT id,owner,name,source,title,revision,updated,tracks FROM shares WHERE owner=? OR id IN (SELECT share_id FROM share_recipients WHERE user_id=?) ORDER BY name,title', (session['user_id'],session['user_id']))]
@@ -1080,12 +1154,14 @@ function shufflePanel(p, row) {
     const panel=document.createElement('div');
     row.appendChild(panel);
     let plan;
-    async function open(undo) {
+    const resumeButton=button('Resume Interrupted Shuffle',()=>open(false,false,true));
+    resumeButton.hidden=!p.unfinished;
+    async function open(undo,check=false,resume=false) {
         panel.innerHTML='<select aria-label="Shuffle method"><option value="balanced">Balanced Shuffle</option><option value="random">Random Shuffle</option></select><p role="status"></p><div class="orders"></div>';
         const [method,status,orders]=panel.children;
-        method.hidden=undo;
-        const apply=button(undo?'Restore original order':'Apply shuffle',async()=>{
-            if(!plan || !confirm('Permanently '+(undo?'restore':'reorder')+' all '+plan.count+' entries in “'+p.title+'”?')) {
+        method.hidden=undo || check || resume;
+        const apply=button(resume?'Confirm resume':undo?'Restore original order':check?'Reapply saved shuffle':'Apply shuffle',async()=>{
+            if(!plan || !confirm((resume?'Resume the interrupted operation? Later manual edits will be overwritten. ':'')+'Permanently '+(plan.undo?'restore':'reorder')+' all '+plan.count+' entries in “'+p.title+'”?')) {
                 message.textContent='No changes made.'; return;
             }
             const fields={playlist:p.ratingKey,ticket:plan.ticket,confirmed:true};
@@ -1098,7 +1174,7 @@ function shufflePanel(p, row) {
 
                     const result=await api(action,fields);
                     if(result.done) {
-                        orders.replaceChildren();
+                        resumeButton.hidden=true; orders.replaceChildren();
                         status.textContent=message.textContent=counts+' · '+result.verified+' tracks verified · '+result.message;
                         return;
                     }
@@ -1107,7 +1183,8 @@ function shufflePanel(p, row) {
                     status.textContent=message.textContent;
                 }
             } catch(e) {
-                status.textContent=e.message+' If interrupted, wait two minutes and preview Undo Last Shuffle.';
+                resumeButton.hidden=false;
+                status.textContent=e.message+' If interrupted, wait two minutes and choose Resume Interrupted Shuffle.';
                 throw e;
             }
         });
@@ -1118,11 +1195,18 @@ function shufflePanel(p, row) {
             apply.hidden=true; plan=null; orders.replaceChildren();
             status.textContent='Reading playlist…';
             try {
-                plan=await api('shuffle_preview',{playlist:p.ratingKey,method:undo?'undo':method.value});
+                plan=await api('shuffle_preview',{playlist:p.ratingKey,method:resume?'resume':undo?'undo':check?'check':method.value});
             } catch(e) { status.textContent=e.message; throw e; }
             status.textContent=summary(plan)+' · '+plan.moves+' moves · Showing first '+plan.current.length+'. '+(plan.moves?'':'Order already matches.');
-            for(const [label,tracks] of [['Current',plan.current],['Proposed',plan.proposed]]) {
+            if(resume) status.textContent+=' '+plan.interruption+' Resuming '+(plan.undo?'undo':'shuffle')+'. '+(plan.checkpoint?'Matches the last saved checkpoint.':'Order differs from the last checkpoint. Review before overwriting later edits.');
+            if(check) status.textContent+=plan.first_difference?
+                ' First difference at track '+plan.first_difference+'. Reapplying will overwrite later manual edits.':
+                ' All entries match the saved shuffle.';
+            const columns=[['Current',plan.current],['Proposed',plan.proposed]];
+            if(plan.proposed_tail.length) columns.push(['Current ending',plan.current_tail],['Proposed ending',plan.proposed_tail]);
+            for(const [label,tracks] of columns) {
                 const list=document.createElement('ol'), heading=document.createElement('strong');
+                if(tracks===plan.proposed_tail || tracks===plan.current_tail) list.start=plan.tail_start;
                 heading.textContent=label;
                 const col=document.createElement('div'); col.append(heading,list); orders.append(col);
                 tracks.forEach(([title,artist,album])=>{
@@ -1131,16 +1215,17 @@ function shufflePanel(p, row) {
                     li.append(title,meta); list.append(li);
                 });
             }
-            apply.hidden=!plan.moves && !undo;
+            apply.hidden=!plan.moves && !undo && !check && !resume;
+            if(check && !plan.moves) apply.textContent="Confirm matching order";
             message.textContent='Preview only. No changes made.';
         }
         method.onchange=()=>{plan=null;apply.hidden=true;orders.replaceChildren();status.textContent='Generate a new preview.';};
-        if(!undo) panel.append(button('Generate / regenerate preview',generate));
+        if(!undo && !check && !resume) panel.append(button('Generate / regenerate preview',generate));
         panel.append(apply,button('Close',async()=>{panel.replaceChildren();message.textContent='';}));
         apply.hidden=true;
-        if(undo) await generate(); else message.textContent='Choose a shuffle method and generate a preview.';
+        if(undo || check || resume) await generate(); else message.textContent='Choose a shuffle method and generate a preview.';
     }
-    panel.before(button('Shuffle Playlist',()=>open(false)),button('Undo Last Shuffle',()=>open(true)));
+    panel.before(resumeButton,button('Shuffle Playlist',()=>open(false)),button('Check last shuffle',()=>open(false,true)),button('Undo Last Shuffle',()=>open(true)));
 }
 async function load() {
     const data = await api('catalogue');
@@ -1288,6 +1373,7 @@ run(async()=>{await load(); if(!message.textContent || message.textContent==='Wo
 def application(environ, start_response):
     global CLIENT_ID
     store = None
+    shuffle_entry = None
     nonce = secrets.token_urlsafe(24)
     extra = []
     content_type = 'application/json; charset=utf-8'
@@ -1323,6 +1409,9 @@ def application(environ, start_response):
                     raise AppError('Invalid request.')
             else:
                 raise AppError('Unsupported content type.', 415)
+            if data.get('action') in ('shuffle_apply', 'shuffle_continue'):
+                shuffle_entry = dict(action=data['action'], stage='authorize')
+                shuffle_log.warning('shuffle %s', json.dumps(shuffle_entry))
             csrf_check(environ, session, data)
             action = data.get('action')
             if action == 'login':
@@ -1342,6 +1431,7 @@ def application(environ, start_response):
                     result = catalogue(store, session, token)
                     result.update(can_copy=bool(user.get("server_owner") and ENABLE_SYNC), people=people, people_warning=warning)
                 elif action in ('shuffle_preview', 'shuffle_apply', 'shuffle_continue'):
+                    shuffle_entry = None
                     result = shuffle_action(store, session, token, data)
                 elif action in ('copy_preview', 'copy_apply'):
                     result = direct_copy(store, session, user, token, data)
@@ -1363,6 +1453,8 @@ def application(environ, start_response):
             raise AppError('Method not allowed.', 405)
     except Exception as exc:
         status = exc.status if isinstance(exc, AppError) else (502 if isinstance(exc, PlexError) else 500)
+        if shuffle_entry:
+            shuffle_log.warning('shuffle %s', json.dumps(dict(shuffle_entry, status=status)))
         message = str(exc) if isinstance(exc, (AppError, PlexError)) else 'Unable to complete the request. Check configuration and server connectivity.'
         if content_type.startswith('text/html'):
             body = '<!doctype html><html lang="en"><title>Plex Playlist Manager</title><h1>Unable to continue</h1><p>%s</p><a href="%s">Return to sign in</a></html>' % (html.escape(message), html.escape(PUBLIC_URL, quote=True))
